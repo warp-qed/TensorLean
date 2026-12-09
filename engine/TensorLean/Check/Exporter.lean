@@ -4,6 +4,7 @@ import TensorLean.Cert.DlfEmit
 import TensorLean.Cert.FootprintEmit
 import TensorLean.Cert.NumericsEmit
 import TensorLean.Cert.FunctionalEmit
+import TensorLean.Cert.GenericValEmit
 import TensorLean.Cert.SpecBindEmit
 import TensorLean.Cert.DisproofEmit
 
@@ -42,7 +43,10 @@ def renderProofPackage (ptxSrc : String) (r : PipelineReport) (nsPrefix : String
   let drfLean := emitDrfCertificate r fullNs
   let dlfLean := emitDlfCertificate r fullNs
   let concreteLean := emitConcreteCertificate ptxSrc r.stmt r fullNs
-  let functionalLean := emitFunctionalCertificate r r.traces fullNs
+  let functionalLean :=
+    match r.specInfo.bind (fun sp => (detectGenericVal r.stmt sp).map (sp, ·)) with
+    | some (sp, plan) => emitGenericFunctionalCertificate ptxSrc r.kernelName fullNs sp plan
+    | none => emitFunctionalCertificate r r.traces fullNs ptxSrc
   let toleranceLean := emitToleranceCertificate r fullNs
   let specBindingOpt := r.specInfo.map fun sp => emitSpecBindingCertificate r sp fullNs
   let bugDisproofOpt := emitBugDisproofCertificate r fullNs

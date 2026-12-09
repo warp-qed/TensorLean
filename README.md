@@ -43,6 +43,27 @@ PYTHONPATH=python python3 -m tensorlean verify \
   --out output/vec_add --check
 ```
 
+### End-to-End Value & Termination Proofs (`TOTAL END-TO-END`)
+
+Generate and kernel-check (`-DwarningAsError=true`, standard axioms `[propext, Classical.choice, Quot.sound]` only) the total end-to-end proofs:
+
+```bash
+# FlashAttention-4 CuBlocksToBatchKernel (SM90 & SM100)
+PYTHONPATH=python python3 -m tensorlean verify \
+  proofs/FA4/CuSeqlensToBlocksKernel/sm90_74e49652dd/kernel.ptx \
+  --out output/fa4_batch_index_sm90 --check
+
+# DeepGEMM transpose_fp32 (SM100, cross-thread shared memory + bar.sync 0)
+PYTHONPATH=python python3 -m tensorlean verify \
+  proofs/DeepGEMM/transpose_fp32/sm100_ef090e4942/kernel.ptx \
+  --out output/deepgemm_transpose_sm100 --check
+```
+
+- **FA4 `CuBlocksToBatchKernel` (`sm90_74e49652dd`, `sm100_c7f79fcb39`)**: `Functional.functional_holds` instantiates `Fa4BatchIndex.TotalCorrectOfMemSpec` directly against the official lowered `MemSpec` (register-allocation-, scheduling-, dead-code-, and commutativity-invariant symbolic binary-search checker, operational `SGridStep*` termination, and literal `memSpec.post`). Scope boundary: FA4 has 17 instances total; this covers the 2 integer batch-index helper kernels, not the 15 main forward/backward attention kernels.
+- **DeepGEMM `transpose_fp32` (`sm100_ef090e4942`)**: `Functional.functional_holds` instantiates `TransposeVal.TotalCorrectOfMemSpec` directly against the official lowered `MemSpec` (register-allocation-invariant symbolic checker, arbitrary-interleaving `SGridStep*` + `bar.sync 0` value flow across 512 threads, operational multi-CTA termination, and literal `memSpec.post`).
+- **External FP32 `--spec-file` kernels (`vec_add`, `scale_bias`, `scalar_axpy`)**: emit both `Functional.functional_holds` (literal `memSpec.post`) and `Functional.functional_terminates` (operational `SGridStep*` termination).
+- **Honest verification tiers**: `verify_proof_package` rejects empty/incomplete directories and vacuous placeholders (`functional_holds : True := trivial`, `spec_f_math_sound ... := rfl`), and explicitly classifies every verified package as `TOTAL END-TO-END`, `PARTIAL END-TO-END`, or `SAFETY / FOOTPRINT ONLY`.
+
 ### Upstream Build Commands
 
 ```bash

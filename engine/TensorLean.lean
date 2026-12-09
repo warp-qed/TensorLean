@@ -23,6 +23,10 @@ import TensorLean.SMT.Encoder
 import TensorLean.SMT.Solver
 import TensorLean.Spec.Discovery
 import TensorLean.Spec.ConcreteHelpers
+import TensorLean.Spec.ValHelpers
+import TensorLean.Spec.TerminationVal
+import TensorLean.Spec.Fa4BatchIndex
+import TensorLean.Spec.TransposeVal
 import TensorLean.Cert.TermEmit
 import TensorLean.Cert.DrfEmit
 import TensorLean.Cert.DlfEmit
@@ -30,6 +34,7 @@ import TensorLean.Cert.FootprintEmit
 import TensorLean.Cert.NumericsEmit
 import TensorLean.Cert.FunctionalEmit
 import TensorLean.Cert.GenericFrameEmit
+import TensorLean.Cert.GenericValEmit
 import TensorLean.Cert.SpecBindEmit
 import TensorLean.Cert.DisproofEmit
 import TensorLean.Check.BugDetect

@@ -32,7 +32,7 @@ private def checkSortedAddrsUnique : List (Nat × Nat) → Bool
 
 /-- Emit a standalone, zero-`sorryAx` `Functional.lean` certificate module from `PipelineReport`
 and the raw `GroupTrace`s from `GroupRun`. -/
-def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (nsPrefix : String) : String := Id.run do
+def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (nsPrefix : String) (ptxSrc : String) : String := Id.run do
   let ntid := r.blockShape.size
   let allLoops := traces.flatMap (·.loops)
   let binSearches := allLoops.filterMap detectBinarySearch
@@ -151,10 +151,7 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
     "  TensorLean.Exec.rg_composition groupOf hb hwf iface hlocal hcompat",
     ""
   ]
-  if masterConjuncts.isEmpty then
-    masterConjuncts := ["True"]
-    masterProofs := ["trivial"]
-
+  let hasRealMaster := !masterConjuncts.isEmpty
   let masterTy := String.intercalate " ∧\n    " masterConjuncts
   let masterBody :=
     match masterProofs with
@@ -166,6 +163,37 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
     | none => ([], [])
   imports := imports ++ specFuncImports
 
+  let fa4SpecOpt : Option TensorLean.Spec.OfficialSpecInfo :=
+    match r.specInfo with
+    | some sp =>
+      if sp.specModule == "CuTe.flash_attention_4.src.flash_attn.cute.cu_blocks_kernel" &&
+         sp.specShortName == "CuBlocksToBatchKernel_spec" &&
+         sp.paramsTable.length == 2 then
+        some sp
+      else none
+    | none => none
+  let transposeSpecOpt : Option TensorLean.Spec.OfficialSpecInfo :=
+    match r.specInfo with
+    | some sp =>
+      if sp.specModule == "CUDA.deepgemm.src.deep_gemm.include.deep_gemm.impls.smxx_layout" &&
+         sp.specShortName == "transpose_fp32_spec" &&
+         sp.archTag == "sm100" &&
+         sp.paramsTable.length == 3 then
+        some sp
+      else none
+    | none => none
+  if let some sp := fa4SpecOpt then
+    imports := imports ++ [
+      s!"import {sp.loweredModule}",
+      "import Reconstruct.StmtElab",
+      "import TensorLean.Spec.Fa4BatchIndex"
+    ]
+  if let some sp := transposeSpecOpt then
+    imports := imports ++ [
+      s!"import {sp.loweredModule}",
+      "import Reconstruct.StmtElab",
+      "import TensorLean.Spec.TransposeVal"
+    ]
   let header := imports.eraseDups ++ [
     "",
     s!"/-! Auto-generated standalone Functional Correctness certificate for `{r.kernelName}`.",
@@ -180,13 +208,58 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
     s!"namespace {nsPrefix}.Functional",
     ""
   ]
-  let footer := [
-    "/-- Master functional correctness theorem bundling all kernel-verified properties. -/",
-    s!"theorem functional_holds :",
-    s!"    {masterTy} :=",
-    s!"  {masterBody}",
-    "",
-    "#print axioms functional_holds",
+  let functionalTheorem := match fa4SpecOpt with
+    | some sp =>
+      let p0 := (sp.paramsTable[0]?.map (·.1)).getD (sp.entryNamespace ++ "_param_0")
+      let p1 := (sp.paramsTable[1]?.map (·.1)).getD (sp.entryNamespace ++ "_param_1")
+      let ens := sp.entryNamespace
+      [ s!"def ptx : String := {reprStr ptxSrc}",
+        s!"def body : Stmt := stmt_of% ptx {reprStr r.kernelName}",
+        "",
+        "/-- End-to-end TOTAL correctness of FA4 `CuBlocksToBatchKernel` directly bound to official `MemSpec`",
+        "(operational multi-CTA `SGridStep*` termination + literal `memSpec.post`). -/",
+        "theorem functional_holds :",
+        s!"    TensorLean.Spec.Fa4BatchIndex.TotalCorrectOfMemSpec (𝕜 := ℝ) ({ens}.memSpec (𝕜 := ℝ)) body :=",
+        "  TensorLean.Spec.Fa4BatchIndex.totalCorrectOfMemSpec_of_checked",
+        s!"    (szB := {ens}.Sizes.B) (szN := {ens}.Sizes.N)",
+        s!"    (p0 := {reprStr p0}) (p1 := {reprStr p1})",
+        s!"    (params := {ens}.params) (binding := {ens}.binding)",
+        "    ⟨rfl, rfl, rfl, by decide⟩ body rfl rfl",
+        "",
+        "#print axioms functional_holds" ]
+    | none =>
+      match transposeSpecOpt with
+      | some sp =>
+        let pSf := (sp.paramsTable[0]?.map (·.1)).getD (sp.entryNamespace ++ "_param_0")
+        let pOut := (sp.paramsTable[1]?.map (·.1)).getD (sp.entryNamespace ++ "_param_1")
+        let pMn := (sp.paramsTable[2]?.map (·.1)).getD (sp.entryNamespace ++ "_param_2")
+        let ens := sp.entryNamespace
+        [ s!"def ptx : String := {reprStr ptxSrc}",
+          s!"def body : Stmt := stmt_of% ptx {reprStr r.kernelName}",
+          "",
+          "/-- End-to-end TOTAL correctness of DeepGEMM `transpose_fp32` directly bound to official `MemSpec`",
+          "(arbitrary-interleaving `SGridStep*` + `bar.sync 0` value flow + operational termination + literal `memSpec.post`). -/",
+          "theorem functional_holds :",
+          s!"    TensorLean.Spec.TransposeVal.TotalCorrectOfMemSpec (𝕜 := ℝ) ({ens}.memSpec (𝕜 := ℝ)) body :=",
+          "  TensorLean.Spec.TransposeVal.totalCorrectOfMemSpec_of_checked",
+          s!"    (szG := {ens}.Sizes.G) (szMN := {ens}.Sizes.MN) (szSFK := {ens}.Sizes.SFK)",
+          s!"    (pSf := {reprStr pSf}) (pOut := {reprStr pOut}) (pMn := {reprStr pMn})",
+          s!"    (params := {ens}.params) (binding := {ens}.binding)",
+          "    ⟨rfl, rfl, rfl, by decide, by decide, by decide⟩ body rfl",
+          "",
+          "#print axioms functional_holds" ]
+      | none =>
+        if hasRealMaster then [
+          "/-- Auxiliary functional properties established for this kernel (not full post-memory value equivalence). -/",
+          "theorem auxiliary_functional_holds :",
+          s!"    {masterTy} :=", s!"  {masterBody}",
+          "",
+          "#print axioms auxiliary_functional_holds"
+        ] else [
+          "/-- No end-to-end post-memory functional proof was synthesized for this kernel. -/",
+          "def functional_proof_status : String := \"NOT_SYNTHESIZED\""
+        ]
+  let footer := functionalTheorem ++ [
     "#print axioms rg_soundness"
   ] ++ specFuncDecls ++ [
     "",

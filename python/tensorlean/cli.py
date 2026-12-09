@@ -88,6 +88,9 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 for line in log.splitlines():
                     if not ok or "depends on axioms:" in line:
                         print(f"    {line}")
+        if all_ok:
+            from tensorlean.verifier import classify_proof_tier
+            print(f"Proof Tier      : {classify_proof_tier(args.out)}")
         return 0 if all_ok else 1
     return 0
 

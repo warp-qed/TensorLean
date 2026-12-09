@@ -920,33 +920,6 @@ def emitSpecFunctionalBridge (sp : OfficialSpecInfo) :
        "  TensorLean.Spec.ConcreteHelpers.binSearch_eq_fin_sum B input.mCuTotalBlocks hpre.1 n.val",
        "",
        "#print axioms spec_f_math_sound" ])
-  else if sp.specShortName == "transpose_fp32_spec" && !sp.specModule.isEmpty then
-    ([s!"import {sp.specModule}"],
-     [ "",
-       "/-- Official `transpose_fp32_spec.f_math` identity: transposed storage preserves all tensor values. -/",
-       "theorem spec_f_math_sound {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜] (G MN SFK : ℕ)",
-       s!"    (input : {sp.specModule}.transpose_fp32_In 𝕜 G MN SFK) :",
-       s!"    (({sp.specModule}.transpose_fp32_spec (𝕜 := 𝕜) G MN SFK).f_math () input).out = input.sf := rfl",
-       "",
-       "#print axioms spec_f_math_sound" ])
-  else if sp.specShortName == "transpose_and_pack_fp32_into_ue8m0_spec" && !sp.specModule.isEmpty then
-    ([s!"import {sp.specModule}"],
-     [ "",
-       "/-- Official `transpose_and_pack_fp32_into_ue8m0_spec.f_math` value-preservation identity. -/",
-       "theorem spec_f_math_sound {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜] (G MN SFK : ℕ)",
-       s!"    (input : {sp.specModule}.transpose_and_pack_fp32_into_ue8m0_In 𝕜 G MN SFK) :",
-       s!"    (({sp.specModule}.transpose_and_pack_fp32_into_ue8m0_spec (𝕜 := 𝕜) G MN SFK).f_math () input).out = input.sf := rfl",
-       "",
-       "#print axioms spec_f_math_sound" ])
-  else if sp.specShortName == "pack_fp32_into_ue8m0_spec" && !sp.specModule.isEmpty then
-    ([s!"import {sp.specModule}"],
-     [ "",
-       "/-- Official `pack_fp32_into_ue8m0_spec.f_math` value-preservation identity. -/",
-       "theorem spec_f_math_sound {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜] (SFK MN : ℕ)",
-       s!"    (input : {sp.specModule}.pack_fp32_into_ue8m0_In 𝕜 SFK MN) :",
-       s!"    (({sp.specModule}.pack_fp32_into_ue8m0_spec (𝕜 := 𝕜) SFK MN).f_math () input).out = input.sf := rfl",
-       "",
-       "#print axioms spec_f_math_sound" ])
   else
     ([], [])
 

@@ -55,6 +55,10 @@ structure OfficialSpecInfo where
   sizeInputIdx       : Option Nat := none
   /-- 0-based index of the `{ grid := ... }` item in `Layout.inputs`. -/
   gridInputIdx       : Option Nat := none
+  /-- First output field name parsed from `outputs := [ ... tensor := output.<f>[...] ... ]`. -/
+  outFieldName       : Option String := none
+  /-- Parsed `(inputIdx, fieldName, varName, hasLayout)` for each `input.<f>` item in `Layout.inputs`. -/
+  inputVarItems      : List (Nat × String × String × Bool) := []
   deriving Repr
 
 /-- Check whether `haystack` contains `needle` as a substring. -/
@@ -118,6 +122,26 @@ def inferPtxArch (ptxSrc : String) (ptxPath : String) : String :=
   else if strContains ptxSrc ".target sm_90" || strContains ptxPath "sm90" then "sm90"
   else ""
 
+/-- Parse `⟨"name", off, sz⟩` tuples from `def params : List Param := [...]`. -/
+private def parseParamsTable (body : String) : List (String × Nat × Nat) :=
+  match body.splitOn "def params : List Param := [" with
+  | _ :: rest :: _ =>
+    let blk := (rest.splitOn "]").headD ""
+    let pieces := blk.splitOn "⟨\""
+    pieces.drop 1 |>.filterMap fun p =>
+      let inside := (p.splitOn "⟩").headD ""
+      match inside.splitOn "\"," with
+      | [nm, numPart] =>
+        let nums := (numPart.splitOn ",").map (fun s => s.trimAscii.toString)
+        match nums with
+        | [sOff, sSz] =>
+          match sOff.toNat?, sSz.toNat? with
+          | some off, some sz => some (nm, off, sz)
+          | _, _ => none
+        | _ => none
+      | _ => none
+  | _ => []
+
 /-- Parse a single `Lowered/*.lean` file and return `OfficialSpecInfo` if it contains `entryName`. -/
 def parseLoweredFileForEntry (loweredModule : String) (src : String) (entryName : String) :
     Option OfficialSpecInfo := Id.run do
@@ -150,6 +174,7 @@ def parseLoweredFileForEntry (loweredModule : String) (src : String) (entryName 
     else
       specMod
   let pCount := parseParamCount body
+  let pTable := parseParamsTable body
   return some {
     loweredModule := loweredModule
     specModule := specModFromFull
@@ -159,6 +184,7 @@ def parseLoweredFileForEntry (loweredModule : String) (src : String) (entryName 
     blockShape := blk
     paramCount := pCount
     archTag := inferArchFromPath loweredModule
+    paramsTable := pTable
   }
 
 /-- Recursively collect all `.lean` files under `dir`. -/
@@ -195,26 +221,6 @@ private def candidateProofsRoots : List System.FilePath :=
   [ System.FilePath.mk "../proofs"
   , System.FilePath.mk "proofs"
   ]
-
-/-- Parse `⟨"name", off, sz⟩` tuples from `def params : List Param := [...]`. -/
-private def parseParamsTable (body : String) : List (String × Nat × Nat) :=
-  match body.splitOn "def params : List Param := [" with
-  | _ :: rest :: _ =>
-    let blk := (rest.splitOn "]").headD ""
-    let pieces := blk.splitOn "⟨\""
-    pieces.drop 1 |>.filterMap fun p =>
-      let inside := (p.splitOn "⟩").headD ""
-      match inside.splitOn "\"," with
-      | [nm, numPart] =>
-        let nums := (numPart.splitOn ",").map (fun s => s.trimAscii.toString)
-        match nums with
-        | [sOff, sSz] =>
-          match sOff.toNat?, sSz.toNat? with
-          | some off, some sz => some (nm, off, sz)
-          | _, _ => none
-        | _ => none
-      | _ => none
-  | _ => []
 
 /-- Parse `("srcVar", .param "pName" subOff (<srcType>))` entries from `def binding : Binding`. -/
 private def parseBindingTable (body : String) : List (String × String × Nat × String) :=
@@ -306,10 +312,22 @@ private def parseVarInItem (item : String) : Option String :=
     | _ => none
   | _ => none
 
-/-- Parse `Layout` metadata (`outVarName`, `sizeVarName`, `inputCount`, `sizeInputIdx`, `gridInputIdx`)
-    from a self-contained spec file containing `Layout :=`. -/
+/-- Extract `<field>` after `prefixDot` (e.g. `input.` or `output.`) inside `tensor := ...`. -/
+private def parseTensorFieldInItem (item prefixDot : String) : Option String :=
+  match item.splitOn prefixDot with
+  | _ :: rest :: _ =>
+    let tok := ((rest.splitOn "[").headD rest).trimAscii.toString
+    let tok := ((tok.splitOn "\n").headD tok).trimAscii.toString
+    let tok := ((tok.splitOn " ").headD tok).trimAscii.toString
+    let tok := ((tok.splitOn ",").headD tok).trimAscii.toString
+    let tok := ((tok.splitOn "}").headD tok).trimAscii.toString
+    if tok.isEmpty then none else some tok
+  | _ => none
+
+/-- Parse `Layout` metadata (`outVarName`, `outFieldName`, `sizeVarName`, `inputCount`,
+    `sizeInputIdx`, `gridInputIdx`, `inputVarItems`) from a self-contained spec file. -/
 private def parseLayoutMeta (src : String) (sizeField? : Option String) :
-    (Option String × Option String × Nat × Option Nat × Option Nat) := Id.run do
+    (Option String × Option String × Option String × Nat × Option Nat × Option Nat × List (Nat × String × String × Bool)) := Id.run do
   match src.splitOn "Layout :=" with
   | _ :: afterLay :: _ =>
     let inputsBlk := match afterLay.splitOn "inputs := [" with
@@ -321,9 +339,11 @@ private def parseLayoutMeta (src : String) (sizeField? : Option String) :
     let inItems := splitBraceItems inputsBlk
     let outItems := splitBraceItems outputsBlk
     let outVar := outItems.head?.bind parseVarInItem
+    let outField := outItems.head?.bind (parseTensorFieldInItem · "output.")
     let mut sizeIdx : Option Nat := none
     let mut sizeVar : Option String := none
     let mut gridIdx : Option Nat := none
+    let mut inVars : List (Nat × String × String × Bool) := []
     for (it, idx) in inItems.zipIdx do
       if strContains it "grid :=" && gridIdx.isNone then
         gridIdx := some idx
@@ -331,8 +351,11 @@ private def parseLayoutMeta (src : String) (sizeField? : Option String) :
         if strContains it s!"tensor := {sf}" && !strContains it "[" && sizeIdx.isNone then
           sizeIdx := some idx
           sizeVar := parseVarInItem it
-    return (outVar, sizeVar, inItems.length, sizeIdx, gridIdx)
-  | _ => return (none, none, 0, none, none)
+      if let some fld := parseTensorFieldInItem it "input." then
+        if let some v := parseVarInItem it then
+          inVars := inVars ++ [(idx, fld, v, strContains it "layout :=")]
+    return (outVar, outField, sizeVar, inItems.length, sizeIdx, gridIdx, inVars)
+  | _ => return (none, none, none, 0, none, none, [])
 
 /-- Find the first `namespace <ns>` in `src` whose body contains `def memSpec`. -/
 private def findMemSpecNamespace (src : String) : Option String :=
@@ -368,7 +391,7 @@ def discoverExternalSpec (specFilePath : String) (entryName : String) :
   let pTable := parseParamsTable body
   let bTable := parseBindingTable body
   let sf := parseSizeFieldName body
-  let (outVar, sizeVar, inCnt, szIdx, gdIdx) := parseLayoutMeta src sf
+  let (outVar, outField, sizeVar, inCnt, szIdx, gdIdx, inVars) := parseLayoutMeta src sf
   let specMod := if base.specModule.isEmpty then "UserSpec" else base.specModule
   return .ok {
     base with
@@ -380,11 +403,13 @@ def discoverExternalSpec (specFilePath : String) (entryName : String) :
     paramsTable := pTable
     bindingTable := bTable
     outVarName := outVar
+    outFieldName := outField
     sizeFieldName := sf
     sizeVarName := sizeVar
     inputCount := inCnt
     sizeInputIdx := szIdx
     gridInputIdx := gdIdx
+    inputVarItems := inVars
   }
 
 /-- Automatically discover the official `Lowered.*` spec for `entryName`.
