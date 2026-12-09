@@ -1,0 +1,32 @@
+name = "TensorLeanEngine"
+version = "0.1.0"
+defaultTargets = ["TensorLean"]
+packagesDir = "../lean/.lake/packages"
+
+[leanOptions]
+autoImplicit = false
+weak.linter.unusedSectionVars = false
+
+[[require]]
+name = "PtxSem"
+path = "../lean"
+
+[[require]]
+name = "specs"
+path = "../specs"
+
+[[require]]
+name = "TensorLeanProofs"
+path = "../proofs"
+
+[[lean_lib]]
+name = "TensorLean"
+globs = ["TensorLean", "TensorLean.+"]
+
+[[lean_lib]]
+name = "Tests"
+globs = ["Tests.+"]
+
+[[lean_exe]]
+name = "tensorlean"
+root = "Main"

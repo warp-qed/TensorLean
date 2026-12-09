@@ -1,0 +1,15 @@
+.version 8.7
+.target sm_80
+.address_size 64
+.visible .entry axpy(.param .u64 ptr, .param .f32 alpha, .param .f32 bias)
+{
+  .reg .b64 %rd;
+  .reg .f32 %f<5>;
+  ld.param.u64 %rd, [ptr];
+  ld.param.f32 %f0, [alpha];
+  ld.param.f32 %f1, [bias];
+  ld.global.f32 %f2, [%rd];
+  fma.rn.f32 %f3, %f0, %f2, %f1;
+  st.global.f32 [%rd], %f3;
+  ret;
+}

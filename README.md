@@ -16,11 +16,34 @@ TensorLean is the first framework for formally verifying production GPU kernels.
 
 ## Release
 
-This repository contains TensorLean's Lean 4 PTX semantics, kernel specifications, and exported proofs:
+This repository is a fork of [TensorLean/TensorLean](https://github.com/TensorLean/TensorLean) that preserves the upstream Lean 4 PTX semantics, kernel specifications, and exported proofs, and adds an open-source automated verification & proof-synthesis engine on top:
 
-- [`lean/`](lean) — PTX operational semantics and proof-checking core.
-- [`specs/`](specs) — Tensor-level kernel specifications.
-- [`proofs/`](https://github.com/TensorLean/TensorLean.proof) — Exported Lean 4 proofs.
+- [`lean/`](lean) — *(Upstream)* PTX operational semantics and proof-checking core (`ProofCore`).
+- [`specs/`](specs) — *(Upstream)* Tensor-level kernel specifications (`DeepGEMM`, `FA2`, `FA3`, `FA4`).
+- [`proofs/`](https://github.com/TensorLean/TensorLean.proof) — *(Upstream submodule)* Compiled PTX kernels, `Lowered.*` specs, and exported Lean 4 proofs.
+- [`engine/`](engine) — *(Fork addition)* Lean 4 automated analysis, bug detection, and zero-`sorryAx` Lean 4 certificate synthesis engine (`DRF`, `DLF`, `Concrete` footprint + generic `SGridStep*` frame synthesizer, `Functional`, `Tolerance`, `SpecBinding`, `BugDisproof`).
+- [`python/tensorlean/`](python/tensorlean) — *(Fork addition)* CLI driver, `-DwarningAsError=true` + `#print axioms` verification harness (including dynamic compilation of arbitrary external `--spec-file` specs), and multi-kernel benchmark suite.
+- [`examples/external_specs/`](examples/external_specs) — *(Fork addition)* Self-contained external PTX + Lean 4 `Spec.lean` examples (`vec_add`, `scale_bias`, `scalar_axpy`).
+
+### Quick Start (Automated Engine)
+
+```bash
+# 1. Build the Lean 4 automated engine
+lake -d engine build TensorLean Tests.Smoke tensorlean
+
+# 2. Verify an official kernel against its lowered spec (with Lean kernel + axiom audit)
+PYTHONPATH=python python3 -m tensorlean verify \
+  proofs/DeepGEMM/transpose_fp32/sm100_ef090e4942/kernel.ptx \
+  --out output/transpose_fp32 --check
+
+# 3. Verify any external brand-new PTX + Spec.lean end-to-end
+PYTHONPATH=python python3 -m tensorlean verify \
+  examples/external_specs/vec_add.ptx \
+  --spec-file examples/external_specs/vec_add_spec.lean \
+  --out output/vec_add --check
+```
+
+### Upstream Build Commands
 
 ```bash
 git clone --recurse-submodules https://github.com/TensorLean/TensorLean.git

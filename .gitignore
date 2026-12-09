@@ -2,9 +2,15 @@
 /lean/.lake/
 /specs/.lake/
 /proofs/.lake/
+/engine/.lake/
+/output/
+/proofs_auto/
+/.pixi/
 *.olean
 *.ilean
 *.c
 *.o
+*.pyc
 __pycache__/
+.pytest_cache/
 .DS_Store

@@ -1,0 +1,20 @@
+.version 8.7
+.target sm_80
+.address_size 64
+.visible .entry exchange(.param .u64 base) {
+.reg .b32 %r<5>;
+.reg .b64 %rd<5>;
+ld.param.u64 %rd0, [base];
+mov.u32 %r0, %tid.x;
+mul.wide.u32 %rd1, %r0, 4;
+add.u64 %rd2, %rd0, %rd1;
+add.u32 %r1, %r0, 10;
+st.global.u32 [%rd2], %r1;
+bar.sync 0;
+sub.u32 %r2, 1, %r0;
+mul.wide.u32 %rd3, %r2, 4;
+add.u64 %rd4, %rd0, %rd3;
+ld.global.u32 %r3, [%rd4];
+st.global.u32 [%rd2+8], %r3;
+ret;
+}

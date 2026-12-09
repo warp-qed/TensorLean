@@ -1,0 +1,40 @@
+[workspace]
+name = "tensorlean-reconstruct"
+version = "0.1.0"
+description = "Open-source reconstruction of the TensorLean verification engine (arXiv:2612.05654) built on TensorLean ProofCore"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = ">=3.11,<3.13"
+z3-solver = ">=4.13"
+pytest = ">=8.0"
+ruff = ">=0.6"
+
+[activation.env]
+PYTHONPATH = "$PIXI_PROJECT_ROOT/python:$PYTHONPATH"
+
+[tasks]
+# Environment & toolchain health check
+doctor = "python -m tensorlean.cli doctor"
+
+# Build the Lean 4 TensorLean automated verification engine (linked to lean/, specs/, proofs/)
+engine-build = "python -m tensorlean.cli build-engine"
+
+# Run Lean 4 smoke tests in engine/
+engine-test = "python -m tensorlean.cli test-engine"
+
+# Inspect a PTX kernel using TensorLean Frontend + reconstructed analysis pipeline
+inspect-ptx = "python -m tensorlean.cli inspect"
+
+# Run full verification pipeline on a PTX kernel
+verify = "python -m tensorlean.cli verify"
+
+# Run automated multi-kernel benchmark suite with Lean kernel & axiom audit
+benchmark = "python -m tensorlean.cli benchmark --out proofs_auto"
+
+# Run Python + integration test suite
+test = "pytest tests -v"
+
+# Lint Python code
+lint = "ruff check python tests"
