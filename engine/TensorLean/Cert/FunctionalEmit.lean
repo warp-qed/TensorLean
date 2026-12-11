@@ -2,6 +2,7 @@ import TensorLean.Check.Pipeline
 import TensorLean.Loop.BinarySearch
 import TensorLean.Cert.TermEmit
 import TensorLean.Cert.SpecBindEmit
+import TensorLean.Cert.RewriteCertEmit
 
 /-!
 # Automatic `Functional.lean` Certificate Synthesizer (`TensorLean.Cert.FunctionalEmit`)
@@ -194,6 +195,15 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
       "import Reconstruct.StmtElab",
       "import TensorLean.Spec.TransposeVal"
     ]
+  -- Generic automatic RewriteCert path (`Reconstruct.CertTactic`) when a closed-form write joined with `f_math`
+  -- (and not overridden by FA4 binary search or transpose full MemSpec proof)
+  if fa4SpecOpt.isNone && transposeSpecOpt.isNone then
+    let joinedCert? := r.rewritePlans.findSome? fun (outFld, isReal, plan) =>
+      if plan.joined then emitRewriteCertModule s!"{nsPrefix}.Functional.Write_{outFld}" outFld isReal plan
+      else none
+    if let some certSrc := joinedCert? then
+      return certSrc
+
   let header := imports.eraseDups ++ [
     "",
     s!"/-! Auto-generated standalone Functional Correctness certificate for `{r.kernelName}`.",

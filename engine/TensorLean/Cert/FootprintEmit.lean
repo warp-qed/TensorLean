@@ -104,11 +104,26 @@ private def opTermSmall (op : SymTmaOp) : Bool :=
   | .store _ _ tmap _ _ => symTermTreeSizeCapped 48 tmap ≤ 48
   | .load _ _ tmap _ _ => symTermTreeSizeCapped 48 tmap ≤ 48
 
+private def emitFpLoopHints (hints : List FpLoopHint) : String :=
+  if hints.isEmpty then "[]"
+  else
+    let items := hints.map fun h =>
+      let mods := h.invModified.map fun ((c, idx), t) => s!"(({c}, {idx}), {emitSymTerm t})"
+      s!"\{ site := {h.site}, iterVar := {h.iterVar}, invModified := [{String.intercalate ", " mods}] }"
+    s!"[{String.intercalate ", " items}]"
+
 /-- Emit a standalone, kernel-verified `Concrete.lean` proving exact operational global-memory
-footprint via `Reconstruct.FootprintCert.fpExecStmt` and `stmt_of%` (`by rfl`). -/
+footprint via `Reconstruct.FootprintCert.fpExecStmt` and `stmt_of%` (`by rfl`), automatically
+falling back to inferred `FpLoopHint`s from `LoopClose` for looped kernels. -/
 def emitConcreteCertificate (ptxSrc : String) (stmt : Stmt) (r : PipelineReport) (nsPrefix : String) : String :=
   let embeddedPtx := extractSingleEntryPtx ptxSrc r.kernelName
-  let fpRes := fpExecStmt (stmtAsyncDsts stmt) [] [] [] stmt
+  let (usedHints, fpRes) :=
+    match fpExecStmt (stmtAsyncDsts stmt) [] [] [] stmt with
+    | some out => ([], some out)
+    | none =>
+      if r.fpHints.isEmpty then ([], none)
+      else (r.fpHints, fpExecStmt (stmtAsyncDsts stmt) r.fpHints [] [] stmt)
+  let hintsExpr := emitFpLoopHints usedHints
   let (opDefs, opMatchers, expectedCount, loopsEmpty) := match fpRes with
     | some out =>
       if out.ops.length ≤ 12 && out.ops.all opTermSmall then
@@ -137,15 +152,15 @@ def emitConcreteCertificate (ptxSrc : String) (stmt : Stmt) (r : PipelineReport)
         "set_option maxHeartbeats 8000000 in",
         "/-- Kernel-verified single-`rfl` operational footprint check directly on compiled PTX `body`. -/",
         "theorem fpExec_verified :",
-        "    checkFp (fpExecStmt (stmtAsyncDsts body) [] [] [] body) = true := by",
+        s!"    checkFp (fpExecStmt (stmtAsyncDsts body) {hintsExpr} [] [] body) = true := by",
         "  rfl",
         "",
         s!"/-- Operational store/TMA count extracted directly from `stmt_of% ptx`. -/",
         s!"theorem fpExec_op_count :",
-        s!"    ∃ out : FpExecOut, fpExecStmt (stmtAsyncDsts body) [] [] [] body = some out ∧",
+        s!"    ∃ out : FpExecOut, fpExecStmt (stmtAsyncDsts body) {hintsExpr} [] [] body = some out ∧",
         s!"      out.ops.length = {expectedCount} := by",
         "  have hc := fpExec_verified",
-        "  cases h : fpExecStmt (stmtAsyncDsts body) [] [] [] body with",
+        s!"  cases h : fpExecStmt (stmtAsyncDsts body) {hintsExpr} [] [] body with",
         "  | none => simp [h, checkFp] at hc",
         "  | some out =>",
         "    refine ⟨out, rfl, ?_⟩",

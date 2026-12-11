@@ -59,6 +59,8 @@ structure OfficialSpecInfo where
   outFieldName       : Option String := none
   /-- Parsed `(inputIdx, fieldName, varName, hasLayout)` for each `input.<f>` item in `Layout.inputs`. -/
   inputVarItems      : List (Nat × String × String × Bool) := []
+  /-- Raw Lean source text of the `specs/<specModule>.lean` (or external spec) file for `SpecExpr`. -/
+  specSource         : Option String := none
   deriving Repr
 
 /-- Check whether `haystack` contains `needle` as a substring. -/
@@ -365,6 +367,22 @@ private def findMemSpecNamespace (src : String) : Option String :=
     let body := (p.splitOn s!"\nend {ns}").headD p
     if !ns.isEmpty && strContains body "def memSpec" then some ns else none
 
+/-- Default candidate paths for `specs/` relative to `engine/` or repo root. -/
+private def candidateSpecsRoots : List System.FilePath :=
+  [ System.FilePath.mk "../specs"
+  , System.FilePath.mk "specs"
+  ]
+
+/-- Attempt to load the Lean source of `specs/<specModule>.lean` for generic `SpecExpr` parsing. -/
+private def loadSpecSourceForModule (specModule : String) : IO (Option String) := do
+  if specModule.isEmpty then return none
+  let relPath := specModule.replace "." "/" ++ ".lean"
+  for root in candidateSpecsRoots do
+    let fp := root / relPath
+    if ← fp.pathExists then
+      return some (← IO.FS.readFile fp)
+  return none
+
 /-- Load and parse an arbitrary external `.lean` spec file (`--spec-file <path>`) anywhere on disk.
     Works for both single-file self-contained specs (`KernelSpec` + `MemSpec` in one file)
     and two-file `Lowered` specs importing an external `KernelSpec` module. -/
@@ -410,6 +428,7 @@ def discoverExternalSpec (specFilePath : String) (entryName : String) :
     sizeInputIdx := szIdx
     gridInputIdx := gdIdx
     inputVarItems := inVars
+    specSource := some src
   }
 
 /-- Automatically discover the official `Lowered.*` spec for `entryName`.
@@ -430,7 +449,11 @@ def discoverOfficialSpec (entryName : String) (ptxSrc : String) (ptxPath : Strin
     let filePath := proofsRoot / relPath
     if ← filePath.pathExists then
       let src ← IO.FS.readFile filePath
-      return parseLoweredFileForEntry modName src entryName
+      match parseLoweredFileForEntry modName src entryName with
+      | some info =>
+        let spSrc ← loadSpecSourceForModule info.specModule
+        return some { info with specSource := spSrc }
+      | none => return none
     return none
 
   let files ← collectLeanFiles (proofsRoot / "Lowered")
@@ -442,11 +465,15 @@ def discoverOfficialSpec (entryName : String) (ptxSrc : String) (ptxPath : Strin
     if let some info := parseLoweredFileForEntry modName src entryName then
       hits := hits ++ [info]
 
-  if hits.isEmpty then
-    return none
-  if !wantArch.isEmpty then
-    if let some exact := hits.find? (fun m => m.archTag == wantArch) then
-      return some exact
-  return hits.head?
+  match hits with
+  | [] => return none
+  | first :: _ =>
+    let chosen :=
+      if !wantArch.isEmpty then
+        (hits.find? (fun m => m.archTag == wantArch)).getD first
+      else
+        first
+    let spSrc ← loadSpecSourceForModule chosen.specModule
+    return some { chosen with specSource := spSrc }
 
 end TensorLean.Spec

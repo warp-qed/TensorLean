@@ -190,4 +190,161 @@ def sampleCvtBf16 : SymTerm :=
   | some r => r.est.valid && r.est.fitsTol (some (.allclose (1 / 100) (1 / 100)))
   | none => false
 
+/-! ## 7. Generic Prover Framework Tests (LoopClose, EpochPushPull, DlfDrfSynth, RewriteCert) -/
+
+-- Generic LoopClose: stride-256 reduction loop infers tripCount, closes into `Fn3.reduce .radd`, and synthesizes `FpLoopHint`
+def testLoopCloseStride : Bool :=
+  let initR : SymRegs := {
+    map := ({} : Std.HashMap RegKey SymTerm)
+      |>.insert (0, 1) (.var .tid)
+      |>.insert (1, 2) (.const 0)
+    base := .const 0
+  }
+  let nextIdx := SymTerm.mk2 (.ibin .add ⟨.s, .w32⟩) (.var .tid) (.const 256)
+  let delta := SymTerm.mk1 (.specElem "input.x" .real) (SymTerm.mk2 .idxCons (.var .tid) (.const 0))
+  let nextAcc := SymTerm.mk2 (.fbin .add {} .f32) (.const 0) delta
+  let stepR : SymRegs := {
+    map := ({} : Std.HashMap RegKey SymTerm)
+      |>.insert (0, 1) nextIdx
+      |>.insert (1, 2) nextAcc
+    base := .const 0
+  }
+  let exitC := SymTerm.mk2 (.setp .lt ⟨.s, .w32⟩) nextIdx (.var (.param 8 .w32))
+  let stub : TensorLean.Exec.LoopSummaryStub := {
+    groupId := 0, headerSite := 42, condGuard := ⟨⟨0⟩, false⟩,
+    bodyEvents := [], entryRegs := initR, stepRegs := stepR, exitCond := exitC
+  }
+  let cl := TensorLean.Exec.closeLoopStub stub 0
+  cl.tripCount.isSome && cl.counters.length == 1 && cl.reductions.length == 1 &&
+    cl.fpHint.site == 42 && cl.fpHint.invModified.length == 1
+
+#guard testLoopCloseStride
+
+-- Generic EpochPushPull: cross-warp shared memory `base + 4*warp` -> `base + 4*lane` unified across `bar.sync`
+def testEpochPushPullUnify : Bool :=
+  let shBase : SymTerm := .const 0
+  let warpIdx := SymTerm.mk2 (.zbin .ediv .int) (.var .tid) (.const 32)
+  let laneIdx := SymTerm.mk2 (.zbin .emod .int) (.var .tid) (.const 32)
+  let wAddr := SymTerm.mk2 (.ibin .add ⟨.u, .w32⟩) shBase (SymTerm.mk2 (.shl ⟨.b, .w32⟩) warpIdx (.const 2))
+  let rAddr := SymTerm.mk2 (.ibin .add ⟨.u, .w32⟩) shBase (SymTerm.mk2 (.shl ⟨.b, .w32⟩) laneIdx (.const 2))
+  let wVal := SymTerm.mk1 (.specElem "warpSum" .real) (SymTerm.mk2 .idxCons warpIdx (.const 0))
+  let evs : List TensorLean.IR.SymEvent := [
+    { id := 0, groupId := 0, site := 10, order := 0, guard := .const 1,
+      kind := .memWrite .shared wAddr 4 wVal .generic 0 },
+    { id := 1, groupId := 0, site := 11, order := 1, guard := .const 1,
+      kind := .barSync (.const 0) none },
+    { id := 2, groupId := 0, site := 12, order := 2, guard := .const 1,
+      kind := .memRead .shared rAddr 4 .generic 0 }
+  ]
+  let res := TensorLean.Exec.resolveBarrierEpochs evs
+  res.numEpochs == 2 && res.resolvedReads.length == 1 &&
+    (res.resolvedReads.head?.map (·.unifiedVia) == some "affine_unify")
+
+#guard testEpochPushPullUnify
+
+-- Generic RewriteCert search: `-∑_{k < R} (exp(sink - lse[k]) * dpsum[k])` == `-(∑_{k < R} (dpsum[k] / exp(lse[k])) * exp(sink))`
+def testGenericRewriteSearchExpSum : Bool :=
+  let h := SymTerm.var (.sreg .ctaidX)
+  let k := SymTerm.var (.bound 0)
+  let rSz := SymTerm.mk1 (.specElem "sz.R" .nat) (.const 0)
+  let idxHK := SymTerm.mk2 .idxCons h (SymTerm.mk2 .idxCons k (.const 0))
+  let idxH := SymTerm.mk2 .idxCons h (.const 0)
+  let sink := SymTerm.mk1 (.specElem "input.sink" .real) idxH
+  let lse := SymTerm.mk1 (.specElem "input.lse" .real) idxHK
+  let dp := SymTerm.mk1 (.specElem "input.dpsum" .real) idxHK
+  -- Kernel side: `∑_{k < R} (-(dp * exp(sink - lse)))`
+  let kBody := SymTerm.mk1 (.real .neg)
+    (SymTerm.mk2 (.fbin .mul {} .f32) dp (SymTerm.mk1 (.real .exp) (SymTerm.mk2 (.fbin .sub {} .f32) sink lse)))
+  let rawKernel := SymTerm.mk3 (.reduce .radd 0) (.const 0) rSz kBody
+  -- Spec side: `-(∑_{k < R} (exp(sink - lse) * dp))`
+  let sBody := SymTerm.mk2 (.real .mul) (SymTerm.mk1 (.real .exp) (SymTerm.mk2 (.real .sub) sink lse)) dp
+  let rawSpec := SymTerm.mk1 (.real .neg) (SymTerm.mk3 (.reduce .radd 0) (.const 0) rSz sBody)
+  let plan := TensorLean.Rewrite.searchRewriteCert rawKernel rawSpec
+  plan.joined
+
+#guard testGenericRewriteSearchExpSum
+
+-- Generic DlfDrfSynth: CTA-uniform `bar.sync 0` inside a uniform loop passes upstream `checkUniformBarSync`!
+def testGenericDlfSynthUniformLoop : Bool :=
+  let barStmt : Stmt := .instr { site := 5, order := 0, guard := none, instr := .bar true (.imm 0) none, strong := false }
+  let loopStmt : Stmt := .doWhile barStmt ⟨⟨0⟩, false⟩
+  let synth := TensorLean.Cert.synthesizeDlfSummary loopStmt ⟨256, 1, 1⟩ [] []
+  synth.proofKind == .uniformBarSync
+
+#guard testGenericDlfSynthUniformLoop
+
+-- Generic SpecExpr parser: parses official FA4 `DSinkReduceKernel` `f_math` (including helper `def dsink` expansion!) into `SymTerm`
+def testGenericSpecExprParse : Bool :=
+  let src := String.intercalate "\n" [
+    "structure SinkBwd (𝕜 : Type) (H R : ℕ) where",
+    "  dpsum : Tensor 𝕜 [H, R]",
+    "  lse : Tensor 𝕜 [H, R]",
+    "  sink : Tensor 𝕜 [H]",
+    "def dsink {H R : ℕ} (t : SinkBwd 𝕜 H R) : Tensor 𝕜 [H] :=",
+    "  -Tensor.sum(exp(Tensor.bcast(t.sink) - t.lse) * t.dpsum)",
+    "def DSinkReduceKernel_spec : KernelSpec In Out where",
+    "  f_math _ (input : In) : Out := { mDSink := dsink(input) }",
+    "  Layout := ..."
+  ]
+  let dummySp : TensorLean.Spec.OfficialSpecInfo := {
+    loweredModule := "M", specModule := "S", specFullName := "DSinkReduceKernel_spec",
+    specShortName := "DSinkReduceKernel_spec", entryNamespace := "N"
+  }
+  let parsed := TensorLean.Spec.parseSpecFMath src dummySp
+  match parsed with
+  | [p] => p.outField == "mDSink" && p.specTerm.hasReduce
+  | _ => false
+
+#guard testGenericSpecExprParse
+
+/-! ## 8. Stage 2 Generic Framework Tests (AsyncPipe PipeDlf.AffSpec, TensorCoreClose, Honest Numerics) -/
+
+-- Milestone 2: Generic AsyncPipe synthesizes a 2-group `mbarrier` ping-pong `PipeDlf.AffSpec` verified by upstream `AffSpec.checkAll = true`!
+def testGenericAsyncPipeAffSpec : Bool :=
+  let prodSpec := TensorLean.Concurrency.synthesizePingPongAffSpec 64 (List.range 32) ((List.range 32).map (· + 32)) false 0
+  let loopSpec := TensorLean.Concurrency.synthesizePingPongAffSpec 64 (List.range 32) ((List.range 32).map (· + 32)) true 0
+  prodSpec.checkAll && loopSpec.checkAll
+
+#guard testGenericAsyncPipeAffSpec
+
+-- Milestone 3: Generic TensorCoreClose closes a `wgmma` `Fn2.mmaAcc` loop into `Fn3.reduce .msum` and detects online-softmax cocycle!
+def testGenericTensorCoreClose : Bool :=
+  let initR : SymRegs := {
+    map := ({} : Std.HashMap RegKey SymTerm)
+      |>.insert (2, 0) (.const 0)         -- MMA accumulator D0
+      |>.insert (2, 1) (.const (-1000))   -- running row max m
+      |>.insert (2, 2) (.const 0)         -- running row sum l
+    base := .const 0
+  }
+  let dot0 := SymTerm.var (.memRead 99 0)
+  let stepD0 := SymTerm.mk2 .mmaAcc (.const 0) dot0
+  let stepM := SymTerm.mk2 (.fbin .max {} .f32) (.const (-1000)) (.var (.memRead 98 0))
+  let stepL := SymTerm.mk3 (.ffma {} .f32) (.var (.memRead 97 0)) (.const 0) (.var (.memRead 96 0))
+  let stepR : SymRegs := {
+    map := ({} : Std.HashMap RegKey SymTerm)
+      |>.insert (2, 0) stepD0
+      |>.insert (2, 1) stepM
+      |>.insert (2, 2) stepL
+    base := .const 0
+  }
+  let stub : TensorLean.Exec.LoopSummaryStub := {
+    groupId := 0, headerSite := 77, condGuard := ⟨⟨0⟩, false⟩,
+    bodyEvents := [], entryRegs := initR, stepRegs := stepR, exitCond := .const 1
+  }
+  let mmas := TensorLean.Exec.closeMmaLoopStub stub 0 [] (some (.const 16))
+  let cc? := TensorLean.Exec.detectOnlineSoftmaxCocycle stub (mmas.map (·.regKey))
+  mmas.length == 1 && cc?.isSome
+
+#guard testGenericTensorCoreClose
+
+-- Milestone 4: Generic Honest Numerics certifies exact `noRounding` writes and verified FP32 ops, and NEVER fakes unverified ops!
+def testGenericHonestNumerics : Bool :=
+  let exactW : SymTerm := SymTerm.mk2 (.ibin .add ⟨.s, .w32⟩) (.var .tid) (.const 1)
+  let fpW : SymTerm := SymTerm.mk2 (.fbin .add {} .f32) (.var (.param 0 .w32)) (.var (.param 4 .w32))
+  let unknownW : SymTerm := SymTerm.mk1 (.fun1 .ex2 {} .f32) (.var (.param 0 .w32))
+  let rep := TensorLean.Numerics.synthesizeNumericsReport [(1, 4, exactW), (2, 4, fpW), (3, 4, unknownW)]
+  rep.exactCount == 1 && rep.verifiedFpCount == 1 && rep.unverifiedCount == 1 && !rep.allCertified
+
+#guard testGenericHonestNumerics
+
 end TensorLean.Tests

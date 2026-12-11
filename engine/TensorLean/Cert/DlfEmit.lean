@@ -1,5 +1,7 @@
 import Reconstruct.DlfDrf.CertCore
 import TensorLean.Check.Pipeline
+import TensorLean.Cert.DlfDrfSynth
+import TensorLean.Cert.PipeBridgeSynth
 
 /-!
 # Automatic `Termination.lean` (DLF & Loop Ranking) Certificate Synthesizer (`TensorLean.Cert.DlfEmit`)
@@ -18,8 +20,17 @@ namespace TensorLean.Cert
 open PtxSem.Semantics PtxSem.Symbolic.Reconstruct.DlfDrf
 open TensorLean.IR TensorLean.Concurrency TensorLean.Check
 
-/-- Emit a standalone, zero-`sorryAx` `Termination.lean` (DLF) certificate module from `PipelineReport`. -/
+/-- Emit a standalone, zero-`sorryAx` `Termination.lean` (DLF) certificate module from `PipelineReport`.
+    First attempts generic `ProofCore` `DlfSummary.AllCtasDeadlockFree` synthesis (`by decide`);
+    falls back honestly to static HB/DLF diagnostics when async `mbarrier`/`PipeBridge` synthesis
+    is required. -/
 def emitDlfCertificate (r : PipelineReport) (nsPrefix : String) : String := Id.run do
+  if let some synth := r.dlfSynth then
+    if let some official := emitGenericOfficialDlfCertificate r.kernelName nsPrefix synth r.specInfo then
+      return official
+  if let some ap := r.asyncPipe then
+    if let some pipeCert := emitPipeDlfCertificate r.kernelName nsPrefix ap then
+      return pipeCert
   let ntid := r.blockShape.size
   let syncStamps := r.hbGraph.stamps
   let mut vcThms : List String := []

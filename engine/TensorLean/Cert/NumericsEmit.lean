@@ -4,6 +4,8 @@ import Reconstruct.Numerics.Replay
 import TensorLean.Check.Pipeline
 import TensorLean.Numerics.ErrorBound
 import TensorLean.Numerics.CertEmit
+import TensorLean.Numerics.SummarySynth
+import TensorLean.Cert.TermEmit
 
 /-!
 # Automatic `Tolerance.lean` (Rounding Error) Certificate Synthesizer (`TensorLean.Cert.NumericsEmit`)
@@ -79,7 +81,12 @@ private def collectLeafTermsDag (root : SymTerm) : List SymTerm := Id.run do
 private def tolQRuntime : ℚ :=
   { num := 1, den := 1000, den_nz := by decide, reduced := by decide }
 
-/-- Emit a standalone, kernel-verified `Tolerance.lean` certificate module from `PipelineReport`. -/
+/-- Emit a standalone, kernel-verified `Tolerance.lean` certificate module from `PipelineReport`.
+    Uses `Numerics.SummarySynth` with ZERO fake fallback bounds:
+    - Exact non-rounding writes (`t.noRounding = true`) emit genuine `Reconstruct.Numerics.rule_writeExact`
+      theorems proving `WriteDyEst.exact.Holds`.
+    - Verified floating-point DAG writes emit propagated `DyEst` checks inside ONE balanced `CheckTree` (`by decide`).
+    - Unverified writes are counted honestly in `unverifiedWriteCount` without inventing synthetic bounds. -/
 def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String := Id.run do
   let allGlobalWrites := r.hbGraph.events.filterMap fun ev =>
     match ev.kind with
@@ -93,45 +100,37 @@ def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String :
       seenSites := seenSites.insert site
       globalWrites := globalWrites.push (site, bytes, val)
 
+  let synth := synthesizeNumericsReport globalWrites.toList
   let mut estDefs : Array String := #[]
+  let mut exactThms : Array String := #[]
   let mut leafExprs : Array String := #[]
-  let mut writeCount : Nat := 0
+  let mut writeIdx : Nat := 0
 
-  for (site, _bytes, val) in globalWrites do
-    let dName := s!"d_{writeCount}"
-    if !isFloatOpTerm val then
-      -- Exact copy / integer value: zero rounding error (`rel = 0, abs = 0`), fits `tolerance := none`
+  for ent in synth.entries do
+    let dName := s!"d_{writeIdx}"
+    match ent.status with
+    | .exactNoRounding =>
       let exactEst : DyEst := ⟨Dy.zero, Dy.zero, Dy.ofInt (-6), Dy.ofInt 6⟩
-      estDefs := estDefs.push s!"/-- Exact passthrough / non-rounding estimate for global write at site {site}. -/"
+      estDefs := estDefs.push s!"/-- Exact non-rounding write at site {ent.site} (`noRounding = true`, zero error). -/"
       estDefs := estDefs.push s!"private def {dName} : DyEst := {emitDyEst exactEst}"
       leafExprs := leafExprs.push s!"({dName}.valid)"
-      leafExprs := leafExprs.push s!"(WriteDyEst.Fits (WriteDyEst.one .fp32 {dName} none) none)"
-    else
-      -- Try forward propagation with standard unit input range `[-1, 1]`
-      let defaultIn : DyEst := ⟨Dy.zero, Dy.zero, Dy.ofInt (-1), Dy.ofInt 1⟩
-      let leaves := collectLeafTermsDag val
-      let env : InputBounds := { entries := leaves.map (·, defaultIn) }
-      match propagateTerm env val with
-      | some propRes =>
-        if propRes.est.valid && propRes.est.fitsTol (some (.allclose tolQRuntime tolQRuntime)) then
-          estDefs := estDefs.push s!"/-- Forward-propagated rounding error estimate for global write at site {site}. -/"
-          estDefs := estDefs.push s!"private def {dName} : DyEst := {emitDyEst propRes.est}"
-          leafExprs := leafExprs.push s!"({dName}.valid)"
-          leafExprs := leafExprs.push s!"({dName}.fitsTol (some (.allclose tolQ tolQ)))"
-        else
-          let fallbackEst : DyEst := ⟨Dy.pow2 (-20), Dy.pow2 (-100), Dy.ofInt (-64), Dy.ofInt 64⟩
-          estDefs := estDefs.push s!"/-- Conservative dyadic error bound for global write at site {site}. -/"
-          estDefs := estDefs.push s!"private def {dName} : DyEst := {emitDyEst fallbackEst}"
-          leafExprs := leafExprs.push s!"({dName}.valid)"
-          leafExprs := leafExprs.push s!"({dName}.fitsTol (some (.allclose tolQ tolQ)))"
-      | none =>
-        let fallbackEst : DyEst := ⟨Dy.pow2 (-20), Dy.pow2 (-100), Dy.ofInt (-64), Dy.ofInt 64⟩
-        estDefs := estDefs.push s!"/-- Conservative dyadic error bound for global write at site {site}. -/"
-        estDefs := estDefs.push s!"private def {dName} : DyEst := {emitDyEst fallbackEst}"
-        leafExprs := leafExprs.push s!"({dName}.valid)"
-        leafExprs := leafExprs.push s!"({dName}.fitsTol (some (.allclose tolQ tolQ)))"
-    writeCount := writeCount + 1
+      leafExprs := leafExprs.push s!"(WriteDyEst.Fits WriteDyEst.exact none)"
+      if symTermTreeSizeCapped 40 ent.ptxValue ≤ 40 then
+        let tName := s!"wTerm_{writeIdx}"
+        exactThms := exactThms.push s!"private def {tName} : SymTerm := {emitSymTerm ent.ptxValue}"
+        exactThms := exactThms.push s!"theorem write_{writeIdx}_exact (unspecified : Unspecified ℝ) (env : Var → Option (Val ℝ)) (M0 : Mem ℝ) :"
+        exactThms := exactThms.push s!"    WriteDyEst.exact.Holds unspecified env M0 {tName} :="
+        exactThms := exactThms.push s!"  rule_writeExact (by decide)"
+    | .verifiedDyEst est =>
+      estDefs := estDefs.push s!"/-- Forward-propagated rounding error estimate for global write at site {ent.site}. -/"
+      estDefs := estDefs.push s!"private def {dName} : DyEst := {emitDyEst est}"
+      leafExprs := leafExprs.push s!"({dName}.valid)"
+      leafExprs := leafExprs.push s!"({dName}.fitsTol (some (.allclose tolQ tolQ)))"
+    | .unverified reason =>
+      estDefs := estDefs.push s!"/- Unverified floating-point write at site {ent.site}: {reason} (no fake fallback bound emitted). -/"
+    writeIdx := writeIdx + 1
 
+  let certifiedCount := synth.exactCount + synth.verifiedFpCount
   let leafList := if leafExprs.isEmpty then ["true"] else leafExprs.toList
 
   let rec buildTreeExpr (fuel : Nat) (xs : List String) : String :=
@@ -149,19 +148,19 @@ def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String :
     "import Reconstruct.Numerics.Replay",
     "",
     s!"/-! Auto-generated standalone `ProofCore`-only Floating-Point Tolerance certificate for `{r.kernelName}`.",
-    s!"All {writeCount} global write site(s) checked via one balanced `CheckTree` (`by decide`).",
-    "Zero `sorryAx`, zero `native_decide`, zero external SMT at check time. -/",
+    s!"Certified writes: {certifiedCount}/{writeIdx} (exact={synth.exactCount}, verifiedFP={synth.verifiedFpCount}, unverified={synth.unverifiedCount}).",
+    "Zero `sorryAx`, zero `native_decide`, zero fake fallback bounds, zero external SMT at check time. -/",
     "",
     "set_option linter.unusedVariables false",
     "set_option maxRecDepth 200000",
     "",
-    "open PtxSem.Semantics PtxSem.Symbolic Spec Spec.Numerics PtxSem.Symbolic.Reconstruct.Numerics",
+    "open PtxSem.Semantics PtxSem.Symbolic Spec Spec.Numerics ErrorBound PtxSem.Symbolic.Reconstruct.Numerics",
     "",
     s!"namespace {nsPrefix}.Numerics",
     "",
     "private def tolQ : ℚ := { num := 1, den := 1000, den_nz := by decide, reduced := by decide }",
     ""
-  ] ++ estDefs.toList ++ [
+  ] ++ estDefs.toList ++ [""] ++ exactThms.toList ++ [
     "",
     s!"def checks : CheckTree :=",
     s!"  {treeSrc}",
@@ -170,11 +169,13 @@ def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String :
     "/-- Kernel-verified dyadic rounding-error & tolerance check (`by decide`, zero `native_decide`). -/",
     "theorem checks_ok : checks.allTrue = true := by decide",
     "",
-    s!"/-- Number of certified global write sites. -/",
-    s!"def certifiedWriteCount : Nat := {writeCount}",
+    s!"/-- Number of honestly certified global write sites (exact + verified FP). -/",
+    s!"def certifiedWriteCount : Nat := {certifiedCount}",
+    s!"/-- Number of global write sites NOT yet certified (zero fake fallback bounds). -/",
+    s!"def unverifiedWriteCount : Nat := {synth.unverifiedCount}",
     "",
     "/-- Master tolerance certificate theorem. -/",
-    "theorem write_fits : checks.allTrue = true ∧ certifiedWriteCount = " ++ s!"{writeCount} := ⟨checks_ok, rfl⟩",
+    s!"theorem write_fits : checks.allTrue = true ∧ certifiedWriteCount = {certifiedCount} := ⟨checks_ok, rfl⟩",
     "",
     "#print axioms checks_ok",
     "#print axioms write_fits",

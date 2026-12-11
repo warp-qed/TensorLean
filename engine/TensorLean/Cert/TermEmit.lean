@@ -81,6 +81,35 @@ def emitVar : Var → String
   | .sharedWindowHigh => "Var.sharedWindowHigh"
   | v => reprStr v
 
+def emitRUn : RUn → String
+  | .ofInt => "RUn.ofInt" | .neg => "RUn.neg" | .abs => "RUn.abs"
+  | .exp => "RUn.exp" | .log => "RUn.log" | .sqrt => "RUn.sqrt"
+  | .tanh => "RUn.tanh" | .pow n => s!"RUn.pow {n}"
+  | .negInf => "RUn.negInf" | .posInf => "RUn.posInf" | .pi => "RUn.pi"
+
+def emitRBin : RBin → String
+  | .add => "RBin.add" | .sub => "RBin.sub" | .mul => "RBin.mul" | .div => "RBin.div"
+  | .max => "RBin.max" | .min => "RBin.min"
+
+def emitZBin : ZBin → String
+  | .add => "ZBin.add" | .sub => "ZBin.sub" | .mul => "ZBin.mul"
+  | .ediv => "ZBin.ediv" | .emod => "ZBin.emod" | .tdiv => "ZBin.tdiv" | .tmod => "ZBin.tmod"
+  | .max => "ZBin.max" | .min => "ZBin.min" | .pow => "ZBin.pow"
+
+def emitZTy : ZTy → String
+  | .int => "ZTy.int" | .nat => "ZTy.nat"
+
+def emitSpecElemTy : SpecElemTy → String
+  | .int => "SpecElemTy.int" | .nat => "SpecElemTy.nat"
+  | .bool => "SpecElemTy.bool" | .real => "SpecElemTy.real"
+  | .extReal => "SpecElemTy.extReal" | .upperExtReal => "SpecElemTy.upperExtReal"
+  | .fin n => s!"SpecElemTy.fin {n}" | .finOf s => s!"SpecElemTy.finOf {reprStr s}"
+
+def emitRedOp : RedOp → String
+  | .iadd => "RedOp.iadd" | .imul => "RedOp.imul" | .imax => "RedOp.imax" | .imin => "RedOp.imin"
+  | .and => "RedOp.and" | .or => "RedOp.or" | .radd => "RedOp.radd" | .rmul => "RedOp.rmul"
+  | .rmax => "RedOp.rmax" | .rmin => "RedOp.rmin" | .msum => "RedOp.msum"
+
 def emitFn1 : Fn1 → String
   | .iun op t => s!"Fn1.iun ({emitIUn op}) ({emitITy t})"
   | .popc t => s!"Fn1.popc ({emitITy t})"
@@ -90,6 +119,8 @@ def emitFn1 : Fn1 → String
   | .pnot => "Fn1.pnot"
   | .initCell w => s!"Fn1.initCell ({emitWidth w})"
   | .initShared w => s!"Fn1.initShared ({emitWidth w})"
+  | .real u => s!"Fn1.real ({emitRUn u})"
+  | .specElem nm ty => s!"Fn1.specElem {reprStr nm} ({emitSpecElemTy ty})"
   | f => reprStr f
 
 def emitFn2 : Fn2 → String
@@ -102,6 +133,9 @@ def emitFn2 : Fn2 → String
   | .pack p => s!"Fn2.pack ({emitPackTy p})"
   | .addx2 sub => s!"Fn2.addx2 {sub}"
   | .idxCons => "Fn2.idxCons"
+  | .real b => s!"Fn2.real ({emitRBin b})"
+  | .zbin b ty => s!"Fn2.zbin ({emitZBin b}) ({emitZTy ty})"
+  | .zcmp c => s!"Fn2.zcmp ({emitCmp c})"
   | f => reprStr f
 
 def emitFn3 : Fn3 → String
@@ -110,6 +144,7 @@ def emitFn3 : Fn3 → String
   | .madWide t => s!"Fn3.madWide ({emitITy t})"
   | .selp => "Fn3.selp"
   | .prmt => "Fn3.prmt"
+  | .reduce op k => s!"Fn3.reduce ({emitRedOp op}) {k}"
   | f => reprStr f
 
 private structure DagEmitState where
