@@ -125,7 +125,7 @@ def computeGroupOccs (events : List SymEvent) (barSpecs : List BarrierSpec := []
         mbarWaits := mbarWaits.map fun e => if e.1 == mbar then (mbar, nextOcc, some parity) else e
         occ := nextOcc
       stamps := stamps ++ [{ eventId := ev.id, groupId := ev.groupId, role := .mbarWait mbar parity, occ := occ }]
-    | .wgmmaIssue wg _ =>
+    | .wgmmaIssue wg .. =>
       stamps := stamps ++ [{ eventId := ev.id, groupId := ev.groupId, role := .wgmmaIssue wg, occ := .const wgmmaCommits }]
     | .wgmmaCommit _ =>
       wgmmaCommits := wgmmaCommits + 1

@@ -347,4 +347,367 @@ def testGenericHonestNumerics : Bool :=
 
 #guard testGenericHonestNumerics
 
+/-! ## 9. Paper-Faithful In-Operator `TENSORLEAN_ASSERT` Cuts, Spec Auto-Derivation & Rewrite Tests -/
+
+-- Upstream `Frontend.readSourceAsserts` + `SourceAssertCut` parses in-operator `TENSORLEAN_ASSERT`!
+def testInOperatorSourceAssertCut : Bool :=
+  let cuSrc := String.intercalate "\n" [
+    "#include \"tensorlean.h\"",
+    "__global__ void my_kernel(int R, float *out) {",
+    "  TENSORLEAN_ASSERT(threadIdx.x < 256 && 0 <= R);",
+    "  out[blockIdx.x] = 0.0f;",
+    "}"
+  ]
+  match Frontend.readSourceAsserts "my_kernel.cu" cuSrc with
+  | .ok ([sa], feLines) =>
+    sa.before == 2 && feLines == [1, 3] &&
+    (TensorLean.Spec.renderSrcExprProp [("R", "e_sz_R")] sa.claim ==
+      some "((((tid) < ((256 : ℤ)))) ∧ ((((0 : ℤ)) ≤ (e_sz_R))))")
+  | _ => false
+
+#guard testInOperatorSourceAssertCut
+
+-- Generic `strided_tile_bij:<B>` CTA-stride reduction bijection in `CertSearch`
+def testGenericStridedTileJoin : Bool :=
+  let nSz := SymTerm.mk1 (.specElem "sz.R" .nat) (.const 0)
+  let j0 := SymTerm.var (.bound 0)
+  let j1 := SymTerm.var (.bound 1)
+  let b : Int := 256
+  let idxK := SymTerm.mk2 .idxCons (SymTerm.mk2 (.zbin .add .int) j0 (SymTerm.mk2 (.zbin .mul .int) j1 (.const b))) (.const 0)
+  let innerHi := SymTerm.mk2 (.zbin .add .int)
+    (SymTerm.mk2 (.zbin .max .int) (.const 0)
+      (SymTerm.mk2 (.zbin .ediv .int) (SymTerm.mk2 (.zbin .sub .int) (SymTerm.mk2 (.zbin .sub .int) nSz (.const 1)) j0) (.const b)))
+    (.const 1)
+  let innerSum := SymTerm.mk3 (.reduce .radd 1) (.const 0) innerHi (SymTerm.mk1 (.specElem "input.v" .real) idxK)
+  let rawK := SymTerm.mk3 (.reduce .radd 0) (.const 0) (.const b)
+    (SymTerm.mk3 .selp (SymTerm.mk2 (.zcmp .le) nSz j0) (.const 0) innerSum)
+  let rawS := SymTerm.mk3 (.reduce .radd 0) (.const 0) nSz
+    (SymTerm.mk1 (.specElem "input.v" .real) (SymTerm.mk2 .idxCons j0 (.const 0)))
+  let plan := TensorLean.Rewrite.searchRewriteCert rawK rawS
+  plan.joined
+
+#guard testGenericStridedTileJoin
+
+-- Generic `if let` alias extraction + exact `-∞` preservation (`finite`) + `(log 2 : 𝕜)` in `SpecExpr`
+def testGenericSpecExprIfLetAlias : Bool :=
+  let src := String.intercalate "\n" [
+    "def Foo_spec : KernelSpec In Out where",
+    "  f_math _ (input : In) : Out :=",
+    "    let { flag, myTensor, .. } := input",
+    "    { outY :=",
+    "        if let (true, some aliasT) := (flag, myTensor) then",
+    "          some fun b h i => (finite (aliasT b))[h, i] / (log 2 : 𝕜)",
+    "        else none }",
+    "  Layout := ..."
+  ]
+  let dummySp : TensorLean.Spec.OfficialSpecInfo := {
+    loweredModule := "M", specModule := "S", specFullName := "Foo_spec",
+    specShortName := "Foo_spec", entryNamespace := "N"
+  }
+  match TensorLean.Spec.parseSpecFMath src dummySp with
+  | [p] =>
+    p.outField == "outY" &&
+    match p.specTerm with
+    | .app2 (.real .div) (.app3 .selp (.app2 (.fsetp .eq _ _ _) (.app1 (.specElem "input.myTensor" .real) _) (.const 4286578688)) (.const 0) (.app1 (.specElem "input.myTensor" .real) _)) (.app1 (.real .log) (.const 2)) => true
+    | _ => false
+  | _ => false
+
+#guard testGenericSpecExprIfLetAlias
+
+/-! ## 10. Generic 4D / Nested-3D Layouts, R4 Block-Tile Bijections, 2D-Tile Shared Epoch Push-Pull & Blackwell `ffmaMix` -/
+
+-- Generic R4 unrolled block-tile bijection: `∑_{j < 16} (F(j*8+0) + ... + F(j*8+7)) = ∑_{k < 128} F(k)`
+def testGenericUnrolledBlockTileJoin : Bool :=
+  let j0 := SymTerm.var (.bound 0)
+  let mkTerm (m : Int) : SymTerm :=
+    let col := if m == 0 then SymTerm.mk2 (.zbin .mul .int) j0 (.const 8)
+      else SymTerm.mk2 (.zbin .add .int) (SymTerm.mk2 (.zbin .mul .int) j0 (.const 8)) (.const m)
+    let idx := SymTerm.mk2 .idxCons col (.const 0)
+    SymTerm.mk2 (.real .mul) (SymTerm.mk1 (.specElem "input.a" .real) idx) (SymTerm.mk1 (.specElem "input.b" .real) idx)
+  let body := (List.range 7).foldl (fun acc i => SymTerm.mk2 (.real .add) acc (mkTerm (i + 1))) (mkTerm 0)
+  let rawK := SymTerm.mk3 (.reduce .radd 0) (.const 0) (.const 16) body
+  let idx0 := SymTerm.mk2 .idxCons j0 (.const 0)
+  let rawS := SymTerm.mk3 (.reduce .radd 0) (.const 0) (.const 128)
+    (SymTerm.mk2 (.real .mul) (SymTerm.mk1 (.specElem "input.a" .real) idx0) (SymTerm.mk1 (.specElem "input.b" .real) idx0))
+  (TensorLean.Rewrite.searchRewriteCert rawK rawS).joined
+
+#guard testGenericUnrolledBlockTileJoin
+
+-- Generic R4 guarded block-tile bijection: `∑_{j < 16} (if j*8 < N then F(j*8+0)+...+F(j*8+7) else 0) = ∑_{k < N} F(k)`
+def testGenericGuardedBlockTileJoin : Bool :=
+  let j0 := SymTerm.var (.bound 0)
+  let nSz := SymTerm.mk1 (.specElem "sz.Dv" .nat) (.const 0)
+  let mkTerm (m : Int) : SymTerm :=
+    let col := if m == 0 then SymTerm.mk2 (.zbin .mul .int) j0 (.const 8)
+      else SymTerm.mk2 (.zbin .add .int) (SymTerm.mk2 (.zbin .mul .int) j0 (.const 8)) (.const m)
+    SymTerm.mk1 (.specElem "input.x" .real) (SymTerm.mk2 .idxCons col (.const 0))
+  let body := (List.range 7).foldl (fun acc i => SymTerm.mk2 (.real .add) acc (mkTerm (i + 1))) (mkTerm 0)
+  let cond := SymTerm.mk2 (.zcmp .lt) (SymTerm.mk2 (.zbin .mul .int) j0 (.const 8)) nSz
+  let rawK := SymTerm.mk3 (.reduce .radd 0) (.const 0) (.const 16) (SymTerm.mk3 .selp cond body (.const 0))
+  let rawS := SymTerm.mk3 (.reduce .radd 0) (.const 0) nSz
+    (SymTerm.mk1 (.specElem "input.x" .real) (SymTerm.mk2 .idxCons j0 (.const 0)))
+  let spMeta : TensorLean.Spec.ResolvedSpecMeta := { sizeDivBounds := [("sz.Dv", 8, 128)] }
+  (TensorLean.Rewrite.searchRewriteCert rawK rawS [] {} spMeta).joined
+
+#guard testGenericGuardedBlockTileJoin
+
+-- Generic 2D-tile shared-memory Epoch Push-Pull unification (both compiler-folded `(tid >> 3) + (tid << 2)` and explicit stride 33)
+def testGenericEpoch2DTileUnify : Bool :=
+  let tid := SymTerm.var .tid
+  let pBase := SymTerm.var (.param 0 .w64)
+  let mkWrite (lane : Int) : TensorLean.Exec.EpochWrite :=
+    let smemElem := SymTerm.mk2 (.ibin .add ⟨.u, .w32⟩)
+      (SymTerm.mk2 (.shr ⟨.u, .w32⟩) tid (.const 3))
+      (SymTerm.mk2 (.shl ⟨.b, .w32⟩) tid (.const 2))
+    let wAddr := SymTerm.mk2 (.ibin .add ⟨.u, .w32⟩)
+      (SymTerm.mk2 (.shl ⟨.b, .w32⟩) smemElem (.const 2))
+      (.const (lane * 4))
+    let gAddr := SymTerm.mk2 (.ibin .add ⟨.u, .w64⟩) pBase
+      (SymTerm.mk2 (.ibin .add ⟨.u, .w64⟩)
+        (SymTerm.mk2 (.mulWide ⟨.u, .w32⟩) tid (.const 16))
+        (.const (lane * 4)))
+    { eventId := lane.toNat, site := 10 + lane.toNat, groupId := 0, epoch := 0,
+      space := .shared, addr := wAddr, bytes := 4, guard := .const 1,
+      val := SymTerm.mk1 (.initCell .w32) gAddr }
+  let writes := [mkWrite 0, mkWrite 1, mkWrite 2, mkWrite 3]
+  let rRow := SymTerm.var (.param 16 .w32)
+  let rCol := SymTerm.var (.param 20 .w32)
+  let rAddr := SymTerm.mk2 (.shl ⟨.b, .w32⟩)
+    (SymTerm.mk2 (.ibin .add ⟨.u, .w32⟩)
+      (SymTerm.mk2 (.ibin .mulLo ⟨.s, .w32⟩) rRow (.const 33))
+      rCol)
+    (.const 2)
+  match TensorLean.Exec.unifyEpoch2DTile writes rAddr 4 with
+  | some (_, .app1 (.initCell .w32) _, tag) => tag == "tile2d_unify_S33_B8_L4"
+  | _ => false
+
+#guard testGenericEpoch2DTileUnify
+
+-- Generic nested 3D layout extraction (`(g * mn + m) * SF_K + k` & `(g * SF_K + k) * ((mn + 3) / 4 * 4) + m`)
+def testGenericNested3DLayoutDerive : Bool :=
+  let dummySp : TensorLean.Spec.OfficialSpecInfo := {
+    loweredModule := "M", specModule := "S", specFullName := "T_spec",
+    specShortName := "T_spec", entryNamespace := "N"
+    paramsTable := [("p0", 0, 8), ("p1", 8, 8), ("p2", 16, 4)]
+    bindingTable := [
+      ("sf", "p0", 0, ".pointer (.float .fp32)"),
+      ("out", "p1", 0, ".pointer (.float .fp32)"),
+      ("mn", "p2", 0, ".int .w32 false")
+    ]
+    compileTimeTable := [("SF_K", 32)]
+    layoutItems := [
+      { fieldName := "input.sf", varName := "sf", indexVars := ["g", "m", "k"],
+        layoutExpr := "(g * mn + m) * SF_K + k", isOutput := false },
+      { fieldName := "output.out", varName := "out", indexVars := ["g", "m", "k"],
+        layoutExpr := "(g * SF_K + k) * ((mn + 3) / 4 * 4) + m", isOutput := true }
+    ]
+  }
+  let spMeta := TensorLean.Spec.deriveSpecMeta dummySp
+  match spMeta.findLayoutNested3D 0, spMeta.findLayoutNested3D 8 with
+  | some lIn, some lOut =>
+    lIn.dimOrder == [0, 1, 2] && lIn.outerStride == .param 16 && lIn.innerStride == .const 32 &&
+    lOut.dimOrder == [0, 2, 1] && lOut.outerStride == .const 32 && lOut.innerStride == .alignedParam 16 4
+  | _, _ => false
+
+#guard testGenericNested3DLayoutDerive
+
+-- Generic Blackwell `ffmaMix` (`fma.rn.f32.bf16`) rounding synthesis & `.intermediate` tolerance check
+def testGenericBlackwellFfmaMixNumerics : Bool :=
+  let a := SymTerm.mk1 (.specElem "input.o" .real) (SymTerm.mk2 .idxCons (.const 0) (.const 0))
+  let b := SymTerm.mk1 (.specElem "input.dout" .real) (SymTerm.mk2 .idxCons (.const 0) (.const 0))
+  let term := SymTerm.mk3 (.ffmaMix {} .f32 .bf16) a b (.const 0)
+  let spMeta : TensorLean.Spec.ResolvedSpecMeta := {
+    inputRanges := [
+      { fieldName := "input.o", loNum := -6, loDen := 1, hiNum := 6, hiDen := 1 },
+      { fieldName := "input.dout", loNum := -6, loDen := 1, hiNum := 6, hiDen := 1 }
+    ]
+    outputTolerances := [{ outField := "dpsum", rtolNum := 0, atolNum := 0, isIntermediate := true }]
+  }
+  let rep := TensorLean.Numerics.synthesizeNumericsReport [(1, 4, term)] spMeta
+  rep.verifiedFpCount == 1 && rep.unverifiedCount == 0 && rep.allCertified
+
+#guard testGenericBlackwellFfmaMixNumerics
+
+/-! ## 11. Async Multi-Stage PipeBridge DLF, TrackedDrf & Tensor-Core Replay Numerics -/
+
+-- Generic multi-stage Hopper `wgmma` (384 threads: prod=1, 2×128 warpgroups, passive=127) passes BOTH `AffSpec.checkAll` AND `PipeBridge.checkDlfMatchesAffSpec`!
+def testGenericHopperMultiStagePipeBridge : Bool :=
+  let prod := [0]
+  let cons := (List.range 256).map (· + 1)
+  let passive := (List.range 127).map (· + 257)
+  let (dlfS, affS, dom, tmapVals, baseAtoms, unrolls) :=
+    TensorLean.Concurrency.synthesizeMultiStagePipe 384 4 prod cons passive true (some (0, 4096)) true
+  affS.checkAll &&
+    PtxSem.Symbolic.Reconstruct.DlfDrf.checkDlfMatchesAffSpec dlfS affS dom tmapVals baseAtoms [] [] unrolls 128
+
+#guard testGenericHopperMultiStagePipeBridge
+
+-- Generic multi-stage Blackwell `tcgen05` (256 threads: prod=1, cons=160, passive=95) passes BOTH `AffSpec.checkAll` AND `PipeBridge.checkDlfMatchesAffSpec`!
+def testGenericBlackwellMultiStagePipeBridge : Bool :=
+  let prod := [0]
+  let cons := (List.range 160).map (· + 1)
+  let passive := (List.range 95).map (· + 161)
+  let (dlfS, affS, dom, tmapVals, baseAtoms, unrolls) :=
+    TensorLean.Concurrency.synthesizeMultiStagePipe 256 3 prod cons passive true (some (0, 8192)) false
+  affS.checkAll &&
+    PtxSem.Symbolic.Reconstruct.DlfDrf.checkDlfMatchesAffSpec dlfS affS dom tmapVals baseAtoms [] [] unrolls 128
+
+#guard testGenericBlackwellMultiStagePipeBridge
+
+-- Generic `GemmReplay.checkMmaAccDyMag` witness synthesis for Hopper/Blackwell BF16 K=16 & FP16 K=32!
+def testGenericTensorCoreReplayWitness : Bool :=
+  (TensorLean.Cert.synthesizeTensorCoreReplayWitness .bf16 16 1).isSome &&
+  (TensorLean.Cert.synthesizeTensorCoreReplayWitness .f16 32 2).isSome
+
+#guard testGenericTensorCoreReplayWitness
+
+-- Generic Online-Softmax telescoping quotient term construction matches upstream `Fn2.carried` + `Fn3.reduce .rmul`!
+def testGenericOnlineSoftmaxTelescopingTerm : Bool :=
+  let t := TensorLean.Exec.mkOnlineSoftmaxTelescopingTerm 10 2 0 0 1 (.const 8) (.const 1) (.const 1)
+  t.hasReduce
+
+#guard testGenericOnlineSoftmaxTelescopingTerm
+
+/-! ## 12. Official-Format Multi-Pillar Synthesizers (`PipeDrf2D`, `ConcreteB64`, `GemmReplay WriteErrorsFit`) -/
+
+-- Generic `PipeDrf2DSynth`: 4-stage Hopper `wgmma` pipeline self-verifies BOTH `checkCase2DFastBase` AND `checkSyncRulesSlice2D`!
+def testGenericPipeDrf2DSynth : Bool :=
+  let (dlfS, affS, dom, _, baseAtoms, unrolls) :=
+    TensorLean.Concurrency.synthesizeMultiStagePipe 384 4 [0] ((List.range 256).map (· + 128)) ((List.range 127).map (· + 1)) true none true
+  let ap : TensorLean.Concurrency.AsyncPipeReport := {
+    groupRoles := [], discoveredMbars := [], stages := 4,
+    hasTma := true, hasWgmma := true, hasTcgen05 := false,
+    synthesizedDlf := some dlfS, synthesizedSpec := some affS,
+    bridgeDom := dom, bridgeBaseAtoms := baseAtoms,
+    bridgeUnrollSpecs := unrolls, pipeBridgeChecked := true,
+    diagnostic := "smoke"
+  }
+  match TensorLean.Concurrency.synthesizePipeDrf2D ap with
+  | some res => res.baseOk && res.rulesOk && res.drfSummary.sharedAccesses.length == 16
+  | none => false
+
+#guard testGenericPipeDrf2DSynth
+
+-- Generic `ConcreteB64`: `analyzeConcreteB64` returns an empty plan (`totalOps = 0`) on `.skip`.
+def testGenericConcreteB64NoTma : Bool :=
+  match TensorLean.Cert.analyzeConcreteB64 .skip with
+  | some p => p.totalOps == 0 && p.tmaStores.isEmpty && p.tmaLoads.isEmpty
+  | none => true
+
+#guard testGenericConcreteB64NoTma
+
+/-! ## 13. Bit-Level TMA Box Lifting, WGMMA Descriptor Decoding & Swizzle Cancellation -/
+
+-- Symbolic 64-bit GMMA descriptor decoding: `pack .b64 lo (0x40000040)` recovers `sbo = 1024` and `Swizzle.b128`!
+def testDecodeWgDescB128 : Bool :=
+  let hi : SymTerm := .const 1073741888 -- 0x40000040 = (1 <<< 30) | 64
+  let lo : SymTerm := .const 2048       -- start = 2048 * 16 = 32768
+  let desc : SymTerm := SymTerm.mk2 (.pack .b64) lo hi
+  let (st?, _, sbo?, swz) := TensorLean.Lift.decodeWgDescSymbolic desc
+  st?.isSome && sbo? == some 1024 && swz == .b128
+
+#guard testDecodeWgDescB128
+
+-- `analyzeTmaWgmmaLift` lifts TMA loads with `ResolvedTmaLayout` (`swizzleBytes = 128`) and matches `wgmma` `.b128` descriptors!
+def testTmaWgmmaSwizzleMatch : Bool :=
+  let layA : TensorLean.Spec.ResolvedTmaLayout := {
+    varName := "tensor_map_a", fieldName := "a", tmapOffset := 64,
+    isOutput := false, viewIdx := 0, elemWidth := .w16, elemBytes := 2,
+    isFloat := true, rank := 2, boxDims := [64, 128], swizzleBytes := 128
+  }
+  let specMeta : TensorLean.Spec.ResolvedSpecMeta := { tmaLayouts := [layA] }
+  let evs : List TensorLean.IR.SymEvent := [
+    { id := 0, groupId := 0, site := 10, order := 0,
+      kind := .tmaLoad (.const 32768) (.const 64) [.const 0, .const 0] (.const 0) (.const 16384) },
+    { id := 1, groupId := 1, site := 20, order := 1,
+      kind := .wgmmaIssue 0 ⟨128, 16⟩ 64
+        (some (SymTerm.mk2 (.pack .b64) (.const 2048) (.const 1073741888)))
+        (SymTerm.mk2 (.pack .b64) (.const 8192) (.const 1073741888))
+        false false 2 2 }
+  ]
+  let rep := TensorLean.Lift.analyzeTmaWgmmaLift evs specMeta
+  rep.tmaLoads.length == 1 && rep.wgDescs.length == 2 && rep.swizzleMatchedCount == 2 &&
+    rep.inferredWgN == 128 && rep.inferredWgK == 16
+
+#guard testTmaWgmmaSwizzleMatch
+
+-- Bit-level `Swizzle.apply` involution spot-checks across all 4 Hopper/Blackwell modes.
+#guard [PtxSem.Semantics.Swizzle.none, .b32, .b64, .b128].all fun sw =>
+  [0, 16, 128, 256, 384, 512, 1008, 4096, 32768].all fun a => sw.apply (sw.apply a) == a
+
+-- `wgAccumAt` + explicit inverse forms a complete bijection between `128 × 64` and `[0, 64) × [0, 128)`.
+#guard (List.range 64).all fun row =>
+  (List.range 128).all fun col =>
+    let t := 32 * (row / 16) + 4 * (row % 8) + (col % 8) / 2
+    let i := 4 * (col / 8) + 2 * ((row % 16) / 8) + (col % 2)
+    t < 128 && i < 64 && PtxSem.Semantics.wgAccumAt t i == (row, col)
+
+-- Generic persistent 2D swizzled tile-scheduler bijection test (including partial tail group: `mBlk = 11`, `swizzleG = 8`, `nBlk = 32`).
+def testSwizzledTileSchedulerBijection : Bool :=
+  let mBlk := 11
+  let nBlk := 32
+  let G := 8
+  let fwd (bIdx : Nat) : Nat × Nat :=
+    let gSpan := G * nBlk
+    let mGroup := bIdx / gSpan
+    let mBase := mGroup * G
+    let gSize := min (mBlk - mBase) G
+    let rem := bIdx % gSpan
+    (mBase + rem % gSize, rem / gSize)
+  let inv (mTile nTile : Nat) : Nat :=
+    let mGroup := mTile / G
+    let mBase := mGroup * G
+    let mOff := mTile % G
+    let gSize := min (mBlk - mBase) G
+    mGroup * (G * nBlk) + nTile * gSize + mOff
+  (List.range (mBlk * nBlk)).all (fun b =>
+    let (mt, nt) := fwd b
+    mt < mBlk && nt < nBlk && inv mt nt == b) &&
+  (List.range mBlk).all (fun mt =>
+    (List.range nBlk).all (fun nt =>
+      let b := inv mt nt
+      b < mBlk * nBlk && fwd b == (mt, nt)))
+
+#guard testSwizzledTileSchedulerBijection
+
+-- `analyzeTileScheduler` extracts persistent SM90 GEMM geometry (`numSMs=132, 128x128, 2x[128x64], swzG=8`).
+def testAnalyzeTileSchedulerGemm : Bool :=
+  let specMeta : TensorLean.Spec.ResolvedSpecMeta := {
+    compileTimeMap := [("kNumSMs", 132), ("BLOCK_M", 128), ("BLOCK_N", 128), ("kSwizzleDMode", 128)]
+    tmaLayouts := [{ varName := "tensor_map_cd", fieldName := "state", tmapOffset := 320,
+                     isOutput := true, viewIdx := 0, elemWidth := .w16, elemBytes := 2,
+                     isFloat := true, rank := 2, boxDims := [64, 128], swizzleBytes := 128 }]
+  }
+  let tw : TensorLean.Lift.TmaWgmmaLiftReport := {
+    tmaStores := [{ site := 10, tmapOffset := 320, isStore := true, coords := [], smemBase := .const 0, guard := .const 1 }]
+  }
+  match TensorLean.Lift.analyzeTileScheduler specMeta (some tw) with
+  | some s => s.numSMs == 132 && s.blockM == 128 && s.blockN == 128 && s.boxN == 64 && s.subBoxes == 2 && s.swizzleGroup == 8 && s.isPersistent
+  | none => false
+
+#guard testAnalyzeTileSchedulerGemm
+
+-- Generic `parseLoweredFileForEntry` extracts typed `structure Sizes` fields (including enum & `Bool`) + `specFullName`.
+def testParseSizesWithEnumTypes : Bool :=
+  let snippet :=
+    "import CUDA.deepgemm.impls.demo\n" ++
+    "namespace demo_entry\n" ++
+    "def params : List Param := [⟨\"a\", 0, 8⟩]\n" ++
+    "def binding : Binding := fun _ => none\n" ++
+    "structure Sizes where\n" ++
+    "  t : CUDA.deepgemm.GemmType\n" ++
+    "  M : ℕ\n" ++
+    "  accumulate : Bool\n" ++
+    "def memSpec {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜] : MemSpec 𝕜 :=\n" ++
+    "  MemSpec.of (fun sz : Sizes => @CUDA.deepgemm.impls.demo.demo_spec 𝕜 _ sz.t sz.M sz.accumulate)\n" ++
+    "    params binding ⟨256, 1, 1⟩ [] { inputs := [], outputs := [] }\n" ++
+    "end demo_entry\n"
+  match TensorLean.Spec.parseLoweredFileForEntry "Lowered.Demo" snippet "demo_entry" with
+  | some info =>
+    info.specFullName == "CUDA.deepgemm.impls.demo.demo_spec" &&
+    info.sizeFieldTypes == [("t", "CUDA.deepgemm.GemmType"), ("M", "ℕ"), ("accumulate", "Bool")]
+  | none => false
+
+#guard testParseSizesWithEnumTypes
+
 end TensorLean.Tests

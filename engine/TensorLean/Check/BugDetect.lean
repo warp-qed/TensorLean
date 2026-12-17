@@ -4,6 +4,7 @@ import PtxSem.Semantics.Structured.Syntax
 import PtxSem.Symbolic.SymTerm
 import TensorLean.IR.Events
 import TensorLean.Spec.Discovery
+import TensorLean.SMT.Solver
 
 /-!
 # Automatic PTX Bug Detector & Counterexample Finder (`TensorLean.Check.BugDetect`)
@@ -35,6 +36,8 @@ inductive BugKind where
   | indexOverflow32 (issueTag : String)
   | unalignedVectorLoad16 (issueTag : String)
   | divByZero32 (issueTag : String)
+  | dataRace (issueTag : String) (site2 : Nat) (bytes1 bytes2 : Nat) (guard2 addr2 : SymTerm) (tidA tidB : Nat)
+  | deadlockStuck (issueTag : String) (ntid needCount arrivedCount : Nat)
   deriving Repr, DecidableEq, BEq
 
 /-- A concrete counterexample environment mapping PTX `Var`s to concrete `ℤ` values. -/
@@ -58,18 +61,26 @@ structure DetectedBug where
   explanation : String
   deriving Repr
 
-/-- Collect all unique DAG nodes of `t` in O(|V|) time (no exponential tree blowup). -/
-private def collectDagNodes (t : SymTerm) : Array SymTerm := Id.run do
-  let mut visited : Std.HashSet SymTerm := {}
+private unsafe def termPtrAddrImpl (t : SymTerm) : USize :=
+  ptrAddrUnsafe t
+
+@[implemented_by termPtrAddrImpl]
+private def termPtrAddr (_ : SymTerm) : USize := 0
+
+/-- Collect all unique DAG nodes of `t` in true O(|V|) time via pointer-address visitation
+    (avoids exponential recursive `Hashable SymTerm` on deep shared `shfl`/rowmax DAGs). -/
+private def collectDagNodes (t : SymTerm) (maxNodes : Nat := 4096) : Array SymTerm := Id.run do
+  let mut visited : Std.HashSet USize := {}
   let mut out : Array SymTerm := #[]
   let mut stack : List SymTerm := [t]
-  while !stack.isEmpty do
+  while !stack.isEmpty && out.size < maxNodes do
     match stack with
     | [] => break
     | cur :: rest =>
       stack := rest
-      if !visited.contains cur then
-        visited := visited.insert cur
+      let key := termPtrAddr cur
+      if !visited.contains key then
+        visited := visited.insert key
         out := out.push cur
         match cur with
         | .app1 _ a => stack := a :: stack
@@ -104,8 +115,9 @@ def collectParams (t : SymTerm) : List (Nat × Width) :=
 /-- Evaluate a `SymTerm` with 64-bit / unbounded `ℤ` arithmetic on 32-bit `madLo` / `mulLo`
     (memoized over DAG sharing so deep warp-shuffle terms never blow up). -/
 private partial def evalNoWrap32Memo (env : Var → Option ℤ) (t : SymTerm) :
-    StateM (Std.HashMap SymTerm (Option ℤ)) (Option ℤ) := do
-  if let some cached := (← get)[t]? then
+    StateM (Std.HashMap USize (Option ℤ)) (Option ℤ) := do
+  let ptrKey := termPtrAddr t
+  if let some cached := (← get)[ptrKey]? then
     return cached
   let res : Option ℤ ← match t with
     | .const z => pure (some z)
@@ -145,7 +157,7 @@ private partial def evalNoWrap32Memo (env : Var → Option ℤ) (t : SymTerm) :
       match ← evalNoWrap32Memo env a, ← evalNoWrap32Memo env b, ← evalNoWrap32Memo env c with
       | some va, some vb, some vc => pure (f.eval va vb vc)
       | _, _, _ => pure none
-  modify (·.insert t res)
+  modify (·.insert ptrKey res)
   return res
 
 def evalNoWrap32 (env : Var → Option ℤ) (t : SymTerm) : Option ℤ :=
@@ -313,12 +325,279 @@ def detectDivByZero32 (stmt : Stmt) (specInfo : Option OfficialSpecInfo) : List 
     else []
   | none => []
 
+/-- Automatically detect definite cross-thread data races (`DRFReport.definiteRaces`)
+    with concrete overlapping byte-interval witnesses verified directly by `SymTerm.eval`. -/
+def detectDefiniteDataRaces (events : List SymEvent) (blockShape : Dim3)
+    (definiteRaces : List (Nat × Nat × String)) : List DetectedBug := Id.run do
+  let ntid := blockShape.size
+  if ntid < 2 || definiteRaces.isEmpty then return []
+  let mut evMap : Std.HashMap Nat SymEvent := {}
+  for ev in events do
+    evMap := evMap.insert ev.id ev
+  let mut found : List DetectedBug := []
+  let mut seenPairs : List (Nat × Nat) := []
+  for (id1, id2, reason) in definiteRaces.take 8 do
+    match evMap[id1]?, evMap[id2]? with
+    | some e1, some e2 =>
+      let pairKey := (min e1.site e2.site, max e1.site e2.site)
+      if !seenPairs.contains pairKey then
+        let extractAddrBytes (ev : SymEvent) : Option (SymTerm × Nat) :=
+          match ev.kind with
+          | .memWrite _ addr bytes _ _ _ => some (addr, bytes)
+          | .memRead _ addr bytes _ _ => some (addr, bytes)
+          | .memAtomic _ _ addr bytes _ => some (addr, bytes)
+          | _ => none
+        match extractAddrBytes e1, extractAddrBytes e2 with
+        | some (a1, b1), some (a2, b2) =>
+          let ps := (collectParams e1.guard ++ collectParams a1 ++ collectParams e2.guard ++ collectParams a2).eraseDups
+          let baseParams : WitnessEnv := ps.zipIdx.map fun ((off, wd), i) =>
+            if wd == .w64 then (Var.param off wd, (4096 + (i : ℤ) * 65536))
+            else (Var.param off wd, (32 : ℤ))
+          let mkThreadEnv (t : Nat) : WitnessEnv :=
+            baseParams ++
+            [ (Var.sreg .ctaidX, 0), (Var.sreg .ctaidY, 0), (Var.sreg .ctaidZ, 0)
+            , (Var.tid, (t : ℤ)), (Var.sreg .tidX, (t : ℤ)), (Var.sreg .laneid, ((t % 32) : ℤ)) ]
+          let cap := min ntid 256
+          let mut hit : Option (Nat × Nat × WitnessEnv × ℤ × ℤ) := none
+          let mut triedA : Nat := 0
+          for tA in List.range cap do
+            if hit.isSome || triedA ≥ 4 then break
+            let wA := mkThreadEnv tA
+            match e1.guard.eval wA.lookupFn, a1.eval wA.lookupFn with
+            | some 1, some p1 =>
+              triedA := triedA + 1
+              for tB in List.range cap do
+                if tB != tA then
+                  let wB := mkThreadEnv tB
+                  match e2.guard.eval wB.lookupFn, a2.eval wB.lookupFn with
+                  | some 1, some p2 =>
+                    if p1 < p2 + (b2 : ℤ) && p2 < p1 + (b1 : ℤ) then
+                      hit := some (tA, tB, wA, p1, p2)
+                      break
+                  | _, _ => pure ()
+            | _, _ => pure ()
+          if let some (tA, tB, wA, p1, p2) := hit then
+            seenPairs := pairKey :: seenPairs
+            found := found ++ [{
+              kind := .dataRace "DRF-Race" e2.site b1 b2 e2.guard a2 tA tB
+              title := s!"Definite data race (sites {e1.site} & {e2.site})"
+              site := e1.site
+              isWrite := true
+              guardTerm := e1.guard
+              targetTerm := a1
+              witness := wA
+              ptxValue := some p1
+              mathValue := some p2
+              explanation := s!"{reason}: thread {tA} accesses [{p1}, {p1 + b1}) while thread {tB} concurrently accesses [{p2}, {p2 + b2}) without happens-before ordering"
+            }]
+        | _, _ => pure ()
+    | _, _ => pure ()
+  return found
+
+private def stmtHasBarSync : Stmt → Bool
+  | .instr g =>
+    match g.instr with
+    | .bar .. => true
+    | _ => false
+  | .seq s1 s2 => stmtHasBarSync s1 || stmtHasBarSync s2
+  | .ite _ s1 s2 => stmtHasBarSync s1 || stmtHasBarSync s2
+  | .doWhile body _ => stmtHasBarSync body
+  | .skip => false
+
+private def stmtHasBarSyncInLoop : Stmt → Bool
+  | .instr _ => false
+  | .seq s1 s2 => stmtHasBarSyncInLoop s1 || stmtHasBarSyncInLoop s2
+  | .ite _ s1 s2 => stmtHasBarSyncInLoop s1 || stmtHasBarSyncInLoop s2
+  | .doWhile body _ => stmtHasBarSync body
+  | .skip => false
+
+/-- Automatically detect divergent all-CTA `bar.sync` deadlocks: aggregates all `barSync barId none`
+    events per barrier ID (requiring no loop-nested `bar.sync` and no partial-count/arrive barrier
+    on the same `barId`), then counts arrivals per thread `t < ntid`. When some threads arrive at
+    least once and others arrive `0` times (`0 < arrived < ntid`), emits a concrete stuck CTA witness. -/
+def detectDeadlockStuck (stmt : Stmt) (events : List SymEvent) (blockShape : Dim3) : List DetectedBug := Id.run do
+  let ntid := blockShape.size
+  if ntid < 2 || ntid > 1024 || stmtHasBarSyncInLoop stmt then return []
+  -- Collect barrier IDs that have partial-count `bar.sync` or `bar.arrive` (not all-CTA barriers)
+  let mut partialBars : List SymTerm := []
+  let mut allCtaBars : List (SymTerm × List SymEvent) := []
+  for ev in events do
+    match ev.kind with
+    | .barSync barId none =>
+      match allCtaBars.find? (fun p => p.1 == barId) with
+      | some _ =>
+        allCtaBars := allCtaBars.map fun (bid, evs) => if bid == barId then (bid, evs ++ [ev]) else (bid, evs)
+      | none =>
+        allCtaBars := allCtaBars ++ [(barId, [ev])]
+    | .barSync barId (some _) => partialBars := barId :: partialBars
+    | .barArrive barId _ => partialBars := barId :: partialBars
+    | _ => pure ()
+
+  let mut found : List DetectedBug := []
+  for (barId, evs) in allCtaBars do
+    if !partialBars.contains barId then
+      -- Collect all parameters across every event on this barrier ID so all threads share one Launch
+      let ps := (evs.foldl (fun acc ev => acc ++ collectParams ev.guard) []).eraseDups
+      let baseParams : WitnessEnv := ps.zipIdx.map fun ((off, wd), i) =>
+        if wd == .w64 then (Var.param off wd, (4096 + (i : ℤ) * 65536))
+        else (Var.param off wd, (32 : ℤ))
+      let mut arrived : Nat := 0
+      let mut skipped : Nat := 0
+      let mut allDecided : Bool := true
+      for t in List.range ntid do
+        let w : WitnessEnv := baseParams ++
+          [ (Var.sreg .ctaidX, 0), (Var.sreg .ctaidY, 0), (Var.sreg .ctaidZ, 0)
+          , (Var.tid, (t : ℤ)), (Var.sreg .tidX, (t : ℤ)), (Var.sreg .laneid, ((t % 32) : ℤ)) ]
+        let fn := w.lookupFn
+        let mut tArrivals : Nat := 0
+        for ev in evs do
+          match ev.guard.eval fn with
+          | some 1 => tArrivals := tArrivals + 1
+          | some 0 => pure ()
+          | _ => allDecided := false; break
+        if !allDecided then break
+        if tArrivals > 0 then arrived := arrived + 1
+        else skipped := skipped + 1
+      if allDecided && arrived > 0 && skipped > 0 && arrived + skipped == ntid then
+        match evs with
+        | firstEv :: _ =>
+          found := found ++ [{
+            kind := .deadlockStuck "DLF-BarDivergence" ntid ntid arrived
+            title := s!"Divergent bar.sync deadlock (site {firstEv.site})"
+            site := firstEv.site
+            isWrite := false
+            guardTerm := firstEv.guard
+            targetTerm := .const 0
+            witness := baseParams ++
+              [ (Var.sreg .ctaidX, 0), (Var.sreg .ctaidY, 0), (Var.sreg .ctaidZ, 0)
+              , (Var.tid, 0), (Var.sreg .tidX, 0), (Var.sreg .laneid, 0) ]
+            ptxValue := some (arrived : ℤ)
+            mathValue := some (ntid : ℤ)
+            explanation := s!"Thread-divergent all-CTA bar.sync at site {firstEv.site}: {arrived} of {ntid} threads arrive while {skipped} never reach it, leaving the CTA permanently deadlocked"
+          }]
+        | [] => pure ()
+  return found
+
 /-- Run all automatic PTX bug detectors on the analyzed kernel. -/
 def detectAllBugs (stmt : Stmt) (events : List SymEvent) (blockShape : Dim3)
-    (specInfo : Option OfficialSpecInfo := none) : List DetectedBug :=
+    (specInfo : Option OfficialSpecInfo := none)
+    (definiteRaces : List (Nat × Nat × String) := [])
+    (_dlfClean : Bool := true) : List DetectedBug :=
   let b490 := detectIndexOverflow32 events blockShape
   let b518 := detectUnalignedV4Loads events
   let b3184 := detectDivByZero32 stmt specInfo
-  b490 ++ b518 ++ b3184
+  let bRace := detectDefiniteDataRaces events blockShape definiteRaces
+  let bDead := detectDeadlockStuck stmt events blockShape
+  b490 ++ b518 ++ b3184 ++ bRace ++ bDead
+
+/-- Convert a parsed SMT model (`smtName ↦ Int`) back into a `WitnessEnv` (`Var ↦ Int`)
+    and fill defaults for auxiliary special registers (`tidX`, `laneid`, `ctaid*`) when needed. -/
+private def smtModelToWitness (entries : List (Var × String)) (model : TensorLean.SMT.SmtModel) :
+    WitnessEnv := Id.run do
+  let mut w : WitnessEnv := []
+  let mut tidVal : Option Int := none
+  for (v, nm) in entries do
+    if let some (_, z) := model.find? (·.1 == nm) then
+      if !w.any (·.1 == v) then
+        let zNorm : ℤ := match v with
+          | .param _ wd =>
+            let m : ℤ := 2 ^ wd.bits
+            if z < 0 || m ≤ z then z % m else z
+          | _ => z
+        w := w ++ [(v, zNorm)]
+      if v == .tid || v == .sreg .tidX then
+        tidVal := some z
+  let t := tidVal.getD 0
+  if !w.any (·.1 == .tid) then w := w ++ [(.tid, t)]
+  if !w.any (·.1 == .sreg .tidX) then w := w ++ [(.sreg .tidX, t)]
+  if !w.any (·.1 == .sreg .laneid) then w := w ++ [(.sreg .laneid, t % 32)]
+  if !w.any (·.1 == .sreg .ctaidX) then w := w ++ [(.sreg .ctaidX, 0)]
+  if !w.any (·.1 == .sreg .ctaidY) then w := w ++ [(.sreg .ctaidY, 0)]
+  if !w.any (·.1 == .sreg .ctaidZ) then w := w ++ [(.sreg .ctaidZ, 0)]
+  return w
+
+/-- Online `QF_BV` SMT counterexample synthesis for 32-bit index overflow and 16-byte vector
+    alignment bugs on candidate sites not already witnessed by fast probes. Every SMT model is
+    independently re-checked against `SymTerm.eval` before acceptance. -/
+def detectBugsWithSmt (events : List SymEvent) (blockShape : Dim3)
+    (alreadyFound : List DetectedBug) (solverCmd : String)
+    (maxQueries : Nat := 12) (timeoutSec : Nat := 2) : IO (List DetectedBug × Nat × Nat) := do
+  let ntid := max 1 blockShape.size
+  let mut found : List DetectedBug := []
+  let mut queriesRun : Nat := 0
+  let mut satCount : Nat := 0
+  let mut seenOverflowSites : List Nat :=
+    alreadyFound.filterMap fun b => match b.kind with | .indexOverflow32 _ => some b.site | _ => none
+  let mut seenAlignSites : List Nat :=
+    alreadyFound.filterMap fun b => match b.kind with | .unalignedVectorLoad16 _ => some b.site | _ => none
+
+  let mut part3Sites : List Nat := []
+  for ev in events do
+    match ev.kind with
+    | .memRead .global _ 4 _ 3 =>
+      if !part3Sites.contains ev.site then part3Sites := ev.site :: part3Sites
+    | _ => pure ()
+
+  for ev in events do
+    if queriesRun ≥ maxQueries then break
+    let info? : Option (SymTerm × Bool × Bool) := match ev.kind with
+      | .memWrite .global addr _ _ _ 0 => some (addr, true, false)
+      | .memRead .global addr bytes _ 0 => some (addr, false, bytes == 4 && part3Sites.contains ev.site)
+      | _ => none
+    if let some (addr, isWr, isV4) := info? then
+      if !seenOverflowSites.contains ev.site && has32BitMul addr && hasParamVar addr && queriesRun < maxQueries then
+        if let some (script, entries) := TensorLean.SMT.encodeOverflow32Query ev.guard addr ntid then
+          queriesRun := queriesRun + 1
+          match ← TensorLean.SMT.runSolver script (some solverCmd) timeoutSec with
+          | .sat _ model =>
+            satCount := satCount + 1
+            let w := smtModelToWitness entries model
+            let fn := w.lookupFn
+            match ev.guard.eval fn, addr.eval fn, evalNoWrap32 fn addr with
+            | some gVal, some ptxA, some mathA =>
+              if gVal != 0 && ptxA != mathA then
+                seenOverflowSites := ev.site :: seenOverflowSites
+                let opKind := if isWr then "global store" else "global load"
+                found := found ++ [{
+                  kind := .indexOverflow32 "SMT-BV-Overflow32"
+                  title := s!"32-bit index overflow ({opKind} at site {ev.site}, Z3-synthesized)"
+                  site := ev.site
+                  isWrite := isWr
+                  guardTerm := ev.guard
+                  targetTerm := addr
+                  witness := w
+                  ptxValue := some ptxA
+                  mathValue := some mathA
+                  explanation := s!"Z3 QF_BV synthesized legal host witness where 32-bit PTX address wraps to {ptxA} ≠ {mathA} (delta = {mathA - ptxA} bytes)"
+                }]
+            | _, _, _ => pure ()
+          | _ => pure ()
+      if isV4 && !seenAlignSites.contains ev.site && hasParamVar addr && queriesRun < maxQueries then
+        if let some (script, entries) := TensorLean.SMT.encodeAlignmentQuery ev.guard addr 4 16 ntid then
+          queriesRun := queriesRun + 1
+          match ← TensorLean.SMT.runSolver script (some solverCmd) timeoutSec with
+          | .sat _ model =>
+            satCount := satCount + 1
+            let w := smtModelToWitness entries model
+            let fn := w.lookupFn
+            match ev.guard.eval fn, addr.eval fn with
+            | some gVal, some ptxA =>
+              if gVal != 0 && ptxA % 4 == 0 && ptxA % 16 != 0 then
+                seenAlignSites := ev.site :: seenAlignSites
+                found := found ++ [{
+                  kind := .unalignedVectorLoad16 "SMT-BV-Align16"
+                  title := s!"Unaligned 128-bit ld.global.v4 load (site {ev.site}, Z3-synthesized)"
+                  site := ev.site
+                  isWrite := false
+                  guardTerm := ev.guard
+                  targetTerm := addr
+                  witness := w
+                  ptxValue := some ptxA
+                  mathValue := none
+                  explanation := s!"Z3 QF_BV synthesized valid 4B-aligned witness evaluating to misaligned 16B load address {ptxA} ({ptxA} % 16 = {ptxA % 16} ≠ 0)"
+                }]
+            | _, _ => pure ()
+          | _ => pure ()
+  return (found, queriesRun, satCount)
 
 end TensorLean.Check

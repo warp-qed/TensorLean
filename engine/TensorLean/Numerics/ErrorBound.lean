@@ -57,12 +57,20 @@ def applyRoundingFit (F : FloatFormat) (ftz : Bool) (rel abs lo hi : Dy) : Optio
     else
       none
 
+private unsafe def ebTermPtrAddrImpl (t : SymTerm) : USize :=
+  ptrAddrUnsafe t
+
+@[implemented_by ebTermPtrAddrImpl]
+private def ebTermPtrAddr (_ : SymTerm) : USize := 0
+
 private partial def propagateTermMemo (envMap : Std.HashMap SymTerm DyEst) (t : SymTerm) :
-    StateM (Std.HashMap SymTerm (Option PropResult)) (Option PropResult) := do
-  if let some cached := (← get)[t]? then
+    StateM (Std.HashMap USize (Option PropResult)) (Option PropResult) := do
+  let ptrKey := ebTermPtrAddr t
+  if let some cached := (← get)[ptrKey]? then
     return cached
   let res : Option PropResult ← do
-    if let some e := envMap[t]? then
+    let isLeaf := match t with | .var _ | .app1 (.initCell _) _ | .app1 (.initShared _) _ => true | _ => false
+    if let some e := (if isLeaf then envMap[t]? else none) then
       pure (some { est := e, checks := [e.valid] })
     else
       match t with
@@ -161,7 +169,7 @@ private partial def propagateTermMemo (envMap : Std.HashMap SymTerm DyEst) (t : 
           pure (some { est := out, checks := rb.checks ++ rc.checks ++ [out.valid] })
         | _ => pure none
       | .unknown => pure none
-  modify fun m => m.insert t res
+  modify fun m => m.insert ptrKey res
   return res
 
 /-- Forward abstract interpretation of a `SymTerm` DAG computing its sound `DyEst` in O(|V|) time. -/

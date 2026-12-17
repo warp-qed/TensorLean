@@ -35,6 +35,9 @@ def emitFTy : FTy → String
   | .f16 => "FTy.f16" | .bf16 => "FTy.bf16" | .f32 => "FTy.f32" | .f64 => "FTy.f64"
   | .f16x2 => "FTy.f16x2" | .bf16x2 => "FTy.bf16x2" | .f32x2 => "FTy.f32x2"
 
+private def singleLineRepr {α : Type} [Repr α] (a : α) : String :=
+  (reprStr a).replace "\n" " "
+
 def emitSReg (s : SReg) : String :=
   match s with
   | .tidX => "SReg.tidX" | .tidY => "SReg.tidY" | .tidZ => "SReg.tidZ"
@@ -42,7 +45,7 @@ def emitSReg (s : SReg) : String :=
   | .ctaidX => "SReg.ctaidX" | .ctaidY => "SReg.ctaidY" | .ctaidZ => "SReg.ctaidZ"
   | .nctaidX => "SReg.nctaidX" | .nctaidY => "SReg.nctaidY" | .nctaidZ => "SReg.nctaidZ"
   | .laneid => "SReg.laneid"
-  | _ => reprStr s
+  | _ => singleLineRepr s
 
 def emitIBin : IBin → String
   | .add => "IBin.add" | .sub => "IBin.sub" | .mulLo => "IBin.mulLo" | .mulHi => "IBin.mulHi"
@@ -79,7 +82,7 @@ def emitVar : Var → String
   | .outIndex k => s!"Var.outIndex {k}"
   | .bound k => s!"Var.bound {k}"
   | .sharedWindowHigh => "Var.sharedWindowHigh"
-  | v => reprStr v
+  | v => singleLineRepr v
 
 def emitRUn : RUn → String
   | .ofInt => "RUn.ofInt" | .neg => "RUn.neg" | .abs => "RUn.abs"
@@ -121,7 +124,7 @@ def emitFn1 : Fn1 → String
   | .initShared w => s!"Fn1.initShared ({emitWidth w})"
   | .real u => s!"Fn1.real ({emitRUn u})"
   | .specElem nm ty => s!"Fn1.specElem {reprStr nm} ({emitSpecElemTy ty})"
-  | f => reprStr f
+  | f => singleLineRepr f
 
 def emitFn2 : Fn2 → String
   | .ibin op t => s!"Fn2.ibin ({emitIBin op}) ({emitITy t})"
@@ -136,7 +139,7 @@ def emitFn2 : Fn2 → String
   | .real b => s!"Fn2.real ({emitRBin b})"
   | .zbin b ty => s!"Fn2.zbin ({emitZBin b}) ({emitZTy ty})"
   | .zcmp c => s!"Fn2.zcmp ({emitCmp c})"
-  | f => reprStr f
+  | f => singleLineRepr f
 
 def emitFn3 : Fn3 → String
   | .bfe t => s!"Fn3.bfe ({emitITy t})"
@@ -145,7 +148,7 @@ def emitFn3 : Fn3 → String
   | .selp => "Fn3.selp"
   | .prmt => "Fn3.prmt"
   | .reduce op k => s!"Fn3.reduce ({emitRedOp op}) {k}"
-  | f => reprStr f
+  | f => singleLineRepr f
 
 private structure DagEmitState where
   seen   : Std.HashMap SymTerm String := {}

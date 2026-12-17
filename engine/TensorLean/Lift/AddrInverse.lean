@@ -1,21 +1,24 @@
 import Spec.Lowering.MemSpec
 import Reconstruct.Summary
 import TensorLean.IR.Events
+import TensorLean.Math.Quasi
+import TensorLean.Math.BitPoly
 
 /-!
 # Event-to-Tensor Space Lifting & Address Inversion (`TensorLean.Lift.AddrInverse`)
 
 Bridges flat 1D PTX byte addresses to logical multi-dimensional tensor coordinates using
-`Spec.Lowering.MemSpec` (`spec_layout`, Paper §3.1, §5.1, Figure 7):
-- Inverts affine / strided / swizzled byte address formulas `base + ∑ idx_k * stride_k` into
-  logical tensor indices `(idx_0, …, idx_{r-1})`.
-- Builds `ViewElem` records (`Reconstruct.Summary.ViewElem`) linking each PTX memory read/write
-  event to its corresponding tensor element in `spec_layout`.
+`Spec.Lowering.MemSpec` (`spec_layout`, Paper §3.1, §5.1, Figure 7) backed by
+`TensorLean.Math.Quasi` and `TensorLean.Math.BitPoly`:
+- Verifies base-pointer ownership before lifting (never blindly matches the first layout!).
+- Strips valid CuTe XOR swizzles (`BitPoly.stripSwizzle`) before coordinate inversion.
+- Inverts BOTH constant `Nat` strides and symbolic runtime parameter strides
+  (`QuasiExpr.invertSymbolicStrides`) into logical tensor indices `(idx_0, …, idx_{r-1})`.
 -/
 
 namespace TensorLean.Lift
 
-open PtxSem.Semantics PtxSem.Symbolic Spec.Lowering TensorLean.IR
+open PtxSem.Semantics PtxSem.Symbolic Spec.Lowering TensorLean.IR TensorLean.Math
 
 /-- A lifted tensor-space coordinate mapping for a 1D physical memory access. -/
 structure LiftedAccess where
@@ -27,23 +30,31 @@ structure LiftedAccess where
   guard      : SymTerm
   deriving Repr
 
-/-- Layout descriptor for affine address inversion: `addr = base + elemBytes * ∑ i, idx_i * stride_i`. -/
+/-- Layout descriptor for affine / symbolic-stride address inversion:
+    `addr = base + elemBytes * ∑ i, idx_i * stride_i`. -/
 structure AffineLayout where
   tensorName : String
   baseAddr   : SymTerm
   elemWidth  : Width
   strides    : List Nat
   extents    : List SymTerm
+  /-- Optional symbolic runtime strides (e.g., `Var.param off .w64`); falls back to `strides` if empty. -/
+  symStrides : List SymTerm := []
   deriving Repr
 
-/-- Attempt to invert a linear byte offset `offset = addr - base` against row-major `strides`
-into logical tensor indices `[idx_0, …, idx_{r-1}]`. -/
+/-- Attempt to invert a linear byte offset `offset = addr - base` against constant `Nat` strides
+    into logical tensor indices `[idx_0, …, idx_{r-1}]`. -/
 def invertAffineOffset (offset : SymTerm) (elemBytes : Nat) (strides : List Nat) : Option (List SymTerm) :=
   if elemBytes == 0 then none
   else
-    let elemIdx :=
-      if elemBytes == 1 then offset
-      else SymTerm.mk2 (.zbin .ediv .int) offset (.const elemBytes)
+    let qOff := QuasiExpr.ofSymTerm offset
+    let qElem :=
+      if elemBytes == 1 then qOff
+      else
+        match qOff.divExact? (Int.ofNat elemBytes) with
+        | some exact => exact
+        | none => QuasiExpr.ofAtom (.ediv qOff.toSymTerm (Int.ofNat elemBytes))
+    let elemIdx := qElem.toSymTerm
     let rec go (rem : SymTerm) : List Nat → List SymTerm
       | [] => []
       | [s] =>
@@ -59,7 +70,8 @@ def invertAffineOffset (offset : SymTerm) (elemBytes : Nat) (strides : List Nat)
           q :: go r rest
     some (go elemIdx strides)
 
-/-- Lift a single `.global` `SymEvent` against a candidate list of `AffineLayout`s. -/
+/-- Lift a single `.global` `SymEvent` against a candidate list of `AffineLayout`s, verifying
+    base-pointer ownership via `QuasiExpr.invertSymbolicStrides` and stripping valid swizzles. -/
 def liftGlobalEvent (layouts : List AffineLayout) (ev : SymEvent) : Option LiftedAccess :=
   let (isWrite, addr) := match ev.kind with
     | .memWrite .global a _ _ _ _ => (true, some a)
@@ -68,9 +80,12 @@ def liftGlobalEvent (layouts : List AffineLayout) (ev : SymEvent) : Option Lifte
   match addr with
   | none => none
   | some a =>
+    let cleanAddr := stripSwizzle a
     layouts.findSome? fun lay =>
-      let diff := SymTerm.mk2 (.zbin .sub .int) a lay.baseAddr
-      match invertAffineOffset diff lay.elemWidth.bytes lay.strides with
+      let effStrides : List SymTerm :=
+        if !lay.symStrides.isEmpty then lay.symStrides
+        else lay.strides.map fun s => .const (Int.ofNat s)
+      match QuasiExpr.invertSymbolicStrides cleanAddr lay.baseAddr lay.elemWidth.bytes effStrides with
       | some idxs =>
         some { eventId := ev.id
                tensorName := lay.tensorName

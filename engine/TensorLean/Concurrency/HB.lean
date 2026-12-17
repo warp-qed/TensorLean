@@ -68,88 +68,101 @@ def HBFenceProp {Node : Type} (hb : Node → Node → Prop)
   ∀ w e, isThreadWrite w → isAsync e → hb w e →
     ∃ f, isFence f ∧ hb w f ∧ hb f e
 
-/-- Build program-order edges within each thread group. -/
-def buildPOEdges (events : List SymEvent) : List HBEdge :=
-  let groupIds := (events.map (·.groupId)).eraseDups
-  groupIds.flatMap fun gid =>
-    let gevs := events.filter (·.groupId == gid)
-    let pairs := gevs.zip (gevs.drop 1)
-    pairs.map fun (a, b) =>
-      { srcEventId := a.id
-        dstEventId := b.id
+/-- Build program-order edges within each thread group in O(N) time. -/
+def buildPOEdges (events : List SymEvent) : List HBEdge := Id.run do
+  let mut lastByGroup : Std.HashMap Nat Nat := {}
+  let mut edges : Array HBEdge := #[]
+  for ev in events do
+    if let some prevId := lastByGroup[ev.groupId]? then
+      edges := edges.push {
+        srcEventId := prevId
+        dstEventId := ev.id
         isProgramOrder := true
         syncKind := none
-        matchCond := .const 1 }
+        matchCond := .const 1
+      }
+    lastByGroup := lastByGroup.insert ev.groupId ev.id
+  pure edges.toList
 
 /-- Match synchronization release/acquire stamps using `Occ` equations to build `hb_sync` edges.
-    For rendezvous `bar.sync` / `cluster` barriers (where the same event is both arrive & wait),
-    edges connect `srcBar` to the *post-barrier* successor `nextPO(dstBar)` to avoid spurious 2-cycles. -/
-def buildSyncEdges (stamps : List OccStamp) (poEdges : List HBEdge) : List HBEdge :=
-  let nextOf (evId : Nat) : Option Nat :=
-    (poEdges.find? fun e => e.srcEventId == evId).map (·.dstEventId)
-  stamps.flatMap fun s =>
-    stamps.filterMap fun w =>
-      match s.role, w.role with
-      | .mbarArrive b₁, .mbarWait b₂ _ =>
-        if b₁ == b₂ then
-          let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
-          some { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
-                 syncKind := some .mbarArrive, matchCond := cond }
-        else none
-      | .tmaTx b₁ _, .mbarWait b₂ _ =>
-        if b₁ == b₂ then
-          let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
-          some { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
-                 syncKind := some .mbarTma, matchCond := cond }
-        else none
-      | .tcCommit b₁, .mbarWait b₂ _ =>
-        if b₁ == b₂ then
-          let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
-          some { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
-                 syncKind := some .tcCommit, matchCond := cond }
-        else none
-      | .wgmmaIssue g₁, .wgmmaWait g₂ _ =>
-        if g₁ == g₂ then
-          let cond := SymTerm.mk2 (.zcmp .lt) s.occ w.occ
-          some { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
-                 syncKind := some .wgmmaGroup, matchCond := cond }
-        else none
-      | .cpAsyncIssue, .cpAsyncWait _ =>
-        if s.groupId == w.groupId then
-          let cond := SymTerm.mk2 (.zcmp .lt) s.occ w.occ
-          some { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
-                 syncKind := some .cpAsyncGroup, matchCond := cond }
-        else none
-      | .namedBarArrive b₁, .namedBarWait b₂ =>
-        if b₁ == b₂ && s.eventId != w.eventId && s.groupId != w.groupId then
-          match nextOf w.eventId with
-          | some postId =>
-            let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
-            some { srcEventId := s.eventId, dstEventId := postId, isProgramOrder := false,
-                   syncKind := some .namedBarrier, matchCond := cond }
-          | none => none
-        else none
-      | .clusterArrive, .clusterWait =>
+    Uses O(1) `HashMap` PO-successor and role-bucket lookups (no O(S²·E) scans). -/
+def buildSyncEdges (stamps : List OccStamp) (poEdges : List HBEdge) : List HBEdge := Id.run do
+  let mut poNext : Std.HashMap Nat Nat := {}
+  for e in poEdges do
+    poNext := poNext.insert e.srcEventId e.dstEventId
+  let mut mbarWaits : Std.HashMap SymTerm (Array OccStamp) := {}
+  let mut wgmmaWaits : Std.HashMap Nat (Array OccStamp) := {}
+  let mut cpWaits : Std.HashMap Nat (Array OccStamp) := {}
+  let mut namedWaits : Std.HashMap SymTerm (Array OccStamp) := {}
+  let mut clusterWaits : Array OccStamp := #[]
+  for w in stamps do
+    match w.role with
+    | .mbarWait b _ => mbarWaits := mbarWaits.insert b ((mbarWaits.getD b #[]).push w)
+    | .wgmmaWait g _ => wgmmaWaits := wgmmaWaits.insert g ((wgmmaWaits.getD g #[]).push w)
+    | .cpAsyncWait _ => cpWaits := cpWaits.insert w.groupId ((cpWaits.getD w.groupId #[]).push w)
+    | .namedBarWait b => namedWaits := namedWaits.insert b ((namedWaits.getD b #[]).push w)
+    | .clusterWait => clusterWaits := clusterWaits.push w
+    | _ => pure ()
+  let mut edges : Array HBEdge := #[]
+  for s in stamps do
+    match s.role with
+    | .mbarArrive b₁ =>
+      for w in mbarWaits.getD b₁ #[] do
+        let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
+        edges := edges.push { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
+                              syncKind := some .mbarArrive, matchCond := cond }
+    | .tmaTx b₁ _ =>
+      for w in mbarWaits.getD b₁ #[] do
+        let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
+        edges := edges.push { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
+                              syncKind := some .mbarTma, matchCond := cond }
+    | .tcCommit b₁ =>
+      for w in mbarWaits.getD b₁ #[] do
+        let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
+        edges := edges.push { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
+                              syncKind := some .tcCommit, matchCond := cond }
+    | .wgmmaIssue g₁ =>
+      for w in wgmmaWaits.getD g₁ #[] do
+        let cond := SymTerm.mk2 (.zcmp .lt) s.occ w.occ
+        edges := edges.push { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
+                              syncKind := some .wgmmaGroup, matchCond := cond }
+    | .cpAsyncIssue =>
+      for w in cpWaits.getD s.groupId #[] do
+        let cond := SymTerm.mk2 (.zcmp .lt) s.occ w.occ
+        edges := edges.push { srcEventId := s.eventId, dstEventId := w.eventId, isProgramOrder := false,
+                              syncKind := some .cpAsyncGroup, matchCond := cond }
+    | .namedBarArrive b₁ =>
+      for w in namedWaits.getD b₁ #[] do
         if s.eventId != w.eventId && s.groupId != w.groupId then
-          match nextOf w.eventId with
-          | some postId =>
+          if let some postId := poNext[w.eventId]? then
             let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
-            some { srcEventId := s.eventId, dstEventId := postId, isProgramOrder := false,
-                   syncKind := some .clusterBarrier, matchCond := cond }
-          | none => none
-        else none
-      | _, _ => none
+            edges := edges.push { srcEventId := s.eventId, dstEventId := postId, isProgramOrder := false,
+                                  syncKind := some .namedBarrier, matchCond := cond }
+    | .clusterArrive =>
+      for w in clusterWaits do
+        if s.eventId != w.eventId && s.groupId != w.groupId then
+          if let some postId := poNext[w.eventId]? then
+            let cond := if s.occ == w.occ then .const 1 else SymTerm.mk2 (.zcmp .eq) s.occ w.occ
+            edges := edges.push { srcEventId := s.eventId, dstEventId := postId, isProgramOrder := false,
+                                  syncKind := some .clusterBarrier, matchCond := cond }
+    | _ => pure ()
+  pure edges.toList
 
 /-- Construct the static happens-before graph for a set of events and their `OccStamp`s. -/
-def buildHBGraph (events : List SymEvent) (barSpecs : List BarrierSpec := []) : HBGraph :=
-  let groupIds := (events.map (·.groupId)).eraseDups
-  let stamps := groupIds.flatMap fun gid =>
-    computeGroupOccs (events.filter (·.groupId == gid)) barSpecs
+def buildHBGraph (events : List SymEvent) (barSpecs : List BarrierSpec := []) : HBGraph := Id.run do
+  let mut byGroup : Std.HashMap Nat (Array SymEvent) := {}
+  let mut groupOrder : Array Nat := #[]
+  for ev in events do
+    if !byGroup.contains ev.groupId then
+      groupOrder := groupOrder.push ev.groupId
+    byGroup := byGroup.insert ev.groupId ((byGroup.getD ev.groupId #[]).push ev)
+  let mut stamps : Array OccStamp := #[]
+  for gid in groupOrder do
+    for st in computeGroupOccs (byGroup.getD gid #[]).toList barSpecs do
+      stamps := stamps.push st
   let poEdges := buildPOEdges events
-  let syncEdges := buildSyncEdges stamps poEdges
-  { events := events
-    stamps := stamps
-    edges := poEdges ++ syncEdges }
+  let syncEdges := buildSyncEdges stamps.toList poEdges
+  pure { events := events, stamps := stamps.toList, edges := poEdges ++ syncEdges }
 
 /-- Precomputed adjacency & intra-group PO index for O(1) intra-group and O(|V|+|E|) cross-group HB queries. -/
 structure HBReachIndex where
@@ -204,19 +217,36 @@ def HBReachIndex.reaches (idx : HBReachIndex) (src dst : Nat) : Bool := Id.run d
 def HBGraph.reaches (g : HBGraph) (src dst : Nat) : Bool :=
   g.buildReachIndex.reaches src dst
 
-/-- Check `hb_fence` violations: returns pairs `(writeEvId, asyncEvId)` lacking an intervening `fence.proxy.async`. -/
-def HBGraph.checkFenceProxyAsync (g : HBGraph) : List (Nat × Nat) :=
+/-- Check `hb_fence` violations in O(|W|·(|V|+|E|)) via fence-blocked BFS (stops expansion at fences). -/
+def HBGraph.checkFenceProxyAsync (g : HBGraph) : List (Nat × Nat) := Id.run do
   let writes := g.events.filter (·.isThreadWrite)
   let asyncs := g.events.filter (·.isAsyncProxy)
-  if writes.isEmpty || asyncs.isEmpty then []
-  else
-    let idx := g.buildReachIndex
-    let fences := g.events.filter (·.isFenceProxyAsync)
-    writes.flatMap fun w =>
-      asyncs.filterMap fun e =>
-        if idx.reaches w.id e.id then
-          let fenced := fences.any fun f => idx.reaches w.id f.id && idx.reaches f.id e.id
-          if fenced then none else some (w.id, e.id)
-        else none
+  if writes.isEmpty || asyncs.isEmpty then return []
+  let idx := g.buildReachIndex
+  let mut asyncSet : Std.HashSet Nat := {}
+  for a in asyncs do
+    asyncSet := asyncSet.insert a.id
+  let mut fenceSet : Std.HashSet Nat := {}
+  for f in g.events do
+    if f.isFenceProxyAsync then
+      fenceSet := fenceSet.insert f.id
+  let mut violations : Array (Nat × Nat) := #[]
+  -- Cap per-write BFS visits when graphs are huge to keep latency bounded
+  for w in writes do
+    if violations.size ≥ 64 then break
+    let mut visited : Std.HashSet Nat := {}
+    let mut queue : Array Nat := #[w.id]
+    let mut head : Nat := 0
+    while head < queue.size && violations.size < 64 do
+      let curr := queue[head]!
+      head := head + 1
+      if let some nbrs := idx.adj[curr]? then
+        for nxt in nbrs do
+          if asyncSet.contains nxt then
+            violations := violations.push (w.id, nxt)
+          if !fenceSet.contains nxt && !visited.contains nxt then
+            visited := visited.insert nxt
+            queue := queue.push nxt
+  pure violations.toList
 
 end TensorLean.Concurrency

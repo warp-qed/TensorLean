@@ -1,5 +1,7 @@
 import Spec.Lowering.MemSpec
 import Reconstruct.FootprintCert
+import Reconstruct.FootprintCertT
+import Reconstruct.FootprintCertExt
 import Reconstruct.SummaryTactic
 import Reconstruct.StructuralCert
 import TensorLean.Loop.BinarySearch
@@ -108,28 +110,107 @@ theorem eval_of_evalInt_pure {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜]
     simp only [Option.map_some, Option.some.injEq, Val.int.injEq] at hv
     exact congrArg some hv
 
+/-- Reverse bridge: for any pure integer `SymTerm`, evaluating over the integer-projection of `env`
+    directly yields `evalInt env M₀ t = some z` even if `env` holds non-integer values at other vars. -/
+theorem evalVal_of_pure_eval {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜]
+    [IsStrictOrderedRing 𝕜] [FloorRing 𝕜] [Spec.Transcendental 𝕜]
+    {env : Var → Option (Val 𝕜)} {M₀ : Mem 𝕜} :
+    ∀ {t : SymTerm} {z : ℤ}, isPureInt t = true →
+      t.eval (fun v => match env v with | some (.int k) => some k | _ => none) = some z →
+      t.evalVal env M₀ = some (.int z)
+  | .const c, z, _, he => by simp [SymTerm.eval] at he; subst he; rfl
+  | .var v, z, _, he => by
+    simp only [SymTerm.eval] at he
+    cases hv : env v with
+    | none => rw [hv] at he; cases he
+    | some val =>
+      cases val with
+      | int k => rw [hv] at he; simp at he; subst he; simp [SymTerm.evalVal, hv]
+      | num _ _ | pair _ _ => rw [hv] at he; cases he
+  | .unknown, _, h, _ => by simp [isPureInt] at h
+  | .app1 f a, z, h, he => by
+    simp only [isPureInt, Bool.and_eq_true, Bool.not_eq_true'] at h
+    simp only [SymTerm.eval, Option.bind_eq_bind] at he
+    cases ha : a.eval (fun v => match env v with | some (.int k) => some k | _ => none) with
+    | none => rw [ha] at he; cases he
+    | some za =>
+      rw [ha, Option.bind_some] at he
+      have iha := evalVal_of_pure_eval (M₀ := M₀) h.2 ha
+      simp only [SymTerm.evalVal, iha, Option.bind_eq_bind, Option.bind_some]
+      rw [Fn1.evalIn_of_not_isData _ (by simp [h.1])] at he
+      rw [Fn1.evalVal_int h.1, he]; rfl
+  | .app2 f a b, z, h, he => by
+    simp only [isPureInt, Bool.and_eq_true, Bool.not_eq_true'] at h
+    have hcut : ∀ s w, f ≠ .cutValue s w := by intro s w heq; subst heq; cases h.1.1.2
+    simp only [SymTerm.eval, Option.bind_eq_bind] at he
+    cases ha : a.eval (fun v => match env v with | some (.int k) => some k | _ => none) with
+    | none => rw [ha] at he; cases he
+    | some za =>
+      cases hb : b.eval (fun v => match env v with | some (.int k) => some k | _ => none) with
+      | none => rw [ha, hb] at he; cases he
+      | some zb =>
+        rw [ha, hb, Option.bind_some, Option.bind_some] at he
+        have iha := evalVal_of_pure_eval (M₀ := M₀) h.1.2 ha
+        have ihb := evalVal_of_pure_eval (M₀ := M₀) h.2 hb
+        simp only [SymTerm.evalVal, iha, ihb, Option.bind_eq_bind, Option.bind_some]
+        rw [Fn2.evalVal_int h.1.1.1 hcut _ M₀ za zb, he]; rfl
+  | .app3 f a b c, z, h, he => by
+    simp only [isPureInt, Bool.and_eq_true] at h
+    cases f with
+    | madLo _ | madWide _ | bfe _ | prmt =>
+      simp only [SymTerm.eval, Option.bind_eq_bind] at he
+      cases ha : a.eval (fun v => match env v with | some (.int k) => some k | _ => none) with
+      | none => rw [ha] at he; cases he
+      | some za =>
+        cases hb : b.eval (fun v => match env v with | some (.int k) => some k | _ => none) with
+        | none => rw [ha, hb] at he; cases he
+        | some zb =>
+          cases hc : c.eval (fun v => match env v with | some (.int k) => some k | _ => none) with
+          | none => rw [ha, hb, hc] at he; cases he
+          | some zc =>
+            rw [ha, hb, hc, Option.bind_some, Option.bind_some, Option.bind_some] at he
+            have iha := evalVal_of_pure_eval (M₀ := M₀) h.1.1.2 ha
+            have ihb := evalVal_of_pure_eval (M₀ := M₀) h.1.2 hb
+            have ihc := evalVal_of_pure_eval (M₀ := M₀) h.2 hc
+            simp only [SymTerm.evalVal, iha, ihb, ihc, Option.bind_eq_bind, Option.bind_some]
+            rw [Fn3.evalVal_int (𝕜 := 𝕜) rfl za zb zc, he]; rfl
+    | _ => cases h.1.1.1
+
+theorem evalInt_of_pure_eval {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜]
+    [IsStrictOrderedRing 𝕜] [FloorRing 𝕜] [Spec.Transcendental 𝕜]
+    {env : Var → Option (Val 𝕜)} {M₀ : Mem 𝕜} {t : SymTerm} {z : ℤ}
+    (hp : isPureInt t = true)
+    (he : t.eval (fun v => match env v with | some (.int k) => some k | _ => none) = some z) :
+    evalInt env M₀ t = some z := by
+  simp [evalInt, evalVal_of_pure_eval hp he]
+
 theorem emod_add_l (a b m : ℤ) : (a % m + b) % m = (a + b) % m := by
   rw [Int.add_emod, Int.emod_emod, ← Int.add_emod]
 
 /-! ## 2. Bit-Vector Disjointness & Masking Lemmas -/
 
-theorem nat_shl7_or_eq (cx tx : ℕ) (htx : tx < 128) :
-    (cx * 128) ||| tx = cx * 128 + tx := by
+/-- General power-of-2 bit-packing identity: `(cx * 2^k) ||| tx = cx * 2^k + tx` whenever `tx < 2^k`. -/
+theorem nat_shl_or_eq (k cx tx : ℕ) (htx : tx < 2 ^ k) :
+    (cx * 2 ^ k) ||| tx = cx * 2 ^ k + tx := by
   apply Nat.eq_of_testBit_eq
   intro j
-  rw [Nat.testBit_or, show cx * 128 = 2 ^ 7 * cx by ring, Nat.testBit_two_pow_mul_add _ htx]
-  by_cases hj : j < 7
-  · have hc0 : (2 ^ 7 * cx).testBit j = false := by
-      have := Nat.testBit_two_pow_mul_add cx (b := 0) (by decide : 0 < 2 ^ 7) j
+  rw [Nat.testBit_or, Nat.mul_comm cx (2 ^ k), Nat.testBit_two_pow_mul_add _ htx]
+  by_cases hj : j < k
+  · have hc0 : (2 ^ k * cx).testBit j = false := by
+      have := Nat.testBit_two_pow_mul_add cx (b := 0) (Nat.two_pow_pos k) j
       simpa [hj] using this
     simp only [hj, ↓reduceIte, hc0, Bool.false_or]
   · have ht0 : tx.testBit j = false :=
       Nat.testBit_lt_two_pow (lt_of_lt_of_le htx
-        ((show 128 = 2 ^ 7 from rfl) ▸ Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 7 ≤ j)))
-    have hcj : (2 ^ 7 * cx).testBit j = cx.testBit (j - 7) := by
-      have := Nat.testBit_two_pow_mul_add cx (b := 0) (by decide : 0 < 2 ^ 7) j
+        (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : k ≤ j)))
+    have hcj : (2 ^ k * cx).testBit j = cx.testBit (j - k) := by
+      have := Nat.testBit_two_pow_mul_add cx (b := 0) (Nat.two_pow_pos k) j
       simpa [hj] using this
     simp only [hj, ↓reduceIte, ht0, hcj, Bool.or_false]
+
+theorem nat_shl7_or_eq (cx tx : ℕ) (htx : tx < 128) :
+    (cx * 128) ||| tx = cx * 128 + tx :=
+  nat_shl_or_eq 7 cx tx htx
 
 theorem nat_and_mask_low2 (n : Nat) (hn : n < 2 ^ 32) :
     n &&& 4294967292 = (n / 4) * 4 := by
@@ -323,6 +404,32 @@ theorem eval_madLo32_linear {env : Var → Option ℤ} {B cx tx : ℕ} {bTy : Ba
     Fn3.eval, ITy.read, Width.bits, scx, sB, stx, ite_self, Option.some.injEq]
   exact h1
 
+/-- Pure `SymTerm.eval` rule for `or.b32(shl.b32(ctaid.x, k), tid.x)` when `tx < 2^k` and `cx * 2^k + tx < 2^32`. -/
+theorem eval_shl_or32_linear {env : Var → Option ℤ} {k cx tx : ℕ}
+    (hcx_env : env (.sreg .ctaidX) = some (cx : ℤ))
+    (htx_env : env (.sreg .tidX) = some (tx : ℤ))
+    (hk : k ≤ 31) (htx : tx < 2 ^ k) (hsum : cx * 2 ^ k + tx < 2 ^ 32) :
+    (SymTerm.app2 (.ibin .or ⟨.b, .w32⟩)
+      (.app2 (.shl ⟨.b, .w32⟩) (.var (.sreg .ctaidX)) (.const (k : ℤ)))
+      (.var (.sreg .tidX))).eval env =
+      some ((cx * 2 ^ k + tx : ℕ) : ℤ) := by
+  have h1 : (cx : ℤ) * (2 ^ k : ℤ) < 2 ^ 32 := by exact_mod_cast Nat.lt_of_le_of_lt (Nat.le_add_right _ tx) hsum
+  have hmod1 : ((cx : ℤ) * (2 ^ k : ℤ)) % (2 ^ 32 : ℤ) = (cx : ℤ) * (2 ^ k : ℤ) :=
+    Int.emod_eq_of_lt (by positivity) h1
+  have hmod2 : ((tx : ℤ)) % (2 ^ 32 : ℤ) = (tx : ℤ) :=
+    Int.emod_eq_of_lt (by positivity) (by exact_mod_cast Nat.lt_of_le_of_lt (Nat.le_add_left tx _) hsum)
+  have htonat1 : ((cx : ℤ) * (2 ^ k : ℤ)).toNat = cx * 2 ^ k := by
+    have : ((cx * 2 ^ k : ℕ) : ℤ) = (cx : ℤ) * (2 ^ k : ℤ) := by push_cast; rfl
+    rw [← this, Int.toNat_natCast]
+  have hmin : min k 32 = k := Nat.min_eq_left (by omega)
+  have hor := nat_shl_or_eq k cx tx htx
+  simp only [SymTerm.eval, hcx_env, htx_env, Option.bind_eq_bind, Option.bind_some,
+    Fn2.eval, IBin.eval, ITy.read, bitsOf, Width.bits, Option.map_some,
+    show (Basic.b = Basic.s) = False from by decide, ↓reduceIte,
+    Int.toNat_natCast, hmin, hmod1, hmod2, htonat1, Option.some.injEq]
+  rw [hor]
+  exact Int.emod_eq_of_lt (by positivity) (by exact_mod_cast hsum)
+
 /-- Pure `SymTerm.eval` rule for `add64(param outOff .w64, mulWide(idxTerm, elemBytes))`. -/
 theorem eval_add64_mulWide {env : Var → Option ℤ} {outOff : ℕ} {idxTerm : SymTerm}
     {base idx elemBytes : ℕ} {bMul bAdd : Basic}
@@ -505,5 +612,159 @@ theorem binSearch_eq_fin_sum (B : Nat) (cu : Fin (B + 1) → Nat)
     dsimp only [f]
     have hmin : min (b.val + 1) B = b.val + 1 := Nat.min_eq_left (by omega)
     exact Int.ofNat_le.mpr (by simpa [hmin, Fin.succ] using hb)
+
+/-! ## 6. TMA `TensorMap` Alignment & Upper-Bound Theorems -/
+
+/-- Every PTX scalar width `w` with `w.bytes ≤ 8` (`w8, w16, w32, w64`) divides `16`. -/
+theorem width_bytes_dvd_16 {w : Width} (hle : w.bytes ≤ 8) : w.bytes ∣ 16 := by
+  cases w with
+  | w8 => exact ⟨16, rfl⟩
+  | w16 => exact ⟨8, rfl⟩
+  | w32 => exact ⟨4, rfl⟩
+  | w64 => exact ⟨2, rfl⟩
+  | w128 => simp [Width.bytes] at hle
+
+private theorem foldl_strides_mod_eq (eb : Nat) (h16 : eb ∣ 16) :
+    ∀ (ps : List (Int × Nat)) (init : Nat),
+      (∀ p ∈ ps, p.2 % 16 = 0) →
+      (ps.foldl (fun a (x, s) => a + x.toNat * s) init) % eb = init % eb
+  | [], init, _ => rfl
+  | (x, s) :: rest, init, hall => by
+    have hs16 : s % 16 = 0 := hall (x, s) (List.Mem.head _)
+    have hseb : eb ∣ s := Nat.dvd_trans h16 (Nat.dvd_of_mod_eq_zero hs16)
+    have hmul : (x.toNat * s) % eb = 0 := Nat.mod_eq_zero_of_dvd (Nat.dvd_mul_left_of_dvd hseb _)
+    have hstep : (init + x.toNat * s) % eb = init % eb := by
+      rw [Nat.add_mod, hmul, Nat.add_zero, Nat.mod_mod]
+    dsimp only [List.foldl]
+    rw [foldl_strides_mod_eq eb h16 rest (init + x.toNat * s)
+      (fun p hp => hall p (List.Mem.tail _ hp)), hstep]
+
+private theorem mem_zip_snd {α β : Type} : ∀ {xs : List α} {ys : List β} {p : α × β},
+    p ∈ xs.zip ys → p.2 ∈ ys
+  | [], _, _, h => by cases h
+  | _ :: _, [], _, h => by cases h
+  | _ :: xs, y :: ys, p, h => by
+    simp only [List.zip_cons_cons, List.mem_cons] at h
+    rcases h with rfl | htl
+    · exact List.Mem.head _
+    · exact List.Mem.tail _ (mem_zip_snd htl)
+
+/-- General TMA element-alignment theorem: ANY well-formed `TensorMap` with `m.elem.bytes ≤ 8`
+    and 16-byte-aligned `m.base` produces `m.elem.bytes`-aligned global addresses at EVERY
+    coordinate tuple `c` (`m.gaddr? c = some a → a % m.elem.bytes = 0`). -/
+theorem tma_gaddr_aligned {m : TensorMap} {c : List Int} {a : Nat}
+    (hwf : m.wellFormed = true) (he8 : m.elem.bytes ≤ 8) (hbase16 : m.base % 16 = 0)
+    (hg : m.gaddr? c = some a) :
+    a % m.elem.bytes = 0 := by
+  unfold TensorMap.gaddr? at hg
+  split_ifs at hg with hcond
+  injection hg with ha; subst ha
+  have hdvd16 : m.elem.bytes ∣ 16 := width_bytes_dvd_16 he8
+  have hbase_eb : m.base % m.elem.bytes = 0 :=
+    Nat.mod_eq_zero_of_dvd (Nat.dvd_trans hdvd16 (Nat.dvd_of_mod_eq_zero hbase16))
+  have hstr16 : ∀ s ∈ m.strides, s % 16 = 0 :=
+    fun s hs => ((tma_wellFormed_stride_facts hwf).2 s hs).1
+  have hfold : (((c.drop 1).zip m.strides).foldl (fun a (x, s) => a + x.toNat * s) 0) % m.elem.bytes = 0 := by
+    rw [foldl_strides_mod_eq m.elem.bytes hdvd16 _ 0 (fun p hp => hstr16 p.2 (mem_zip_snd hp))]
+    exact Nat.zero_mod _
+  rw [Nat.add_mod, hfold, Nat.add_zero, Nat.mod_mod, Nat.add_mod, hbase_eb, Nat.mul_mod_left, Nat.add_zero, Nat.zero_mod]
+
+/-- General `TensorMap.place` alignment theorem: directly discharges TMA store alignment obligations
+    from `m.wellFormed`, `m.elem.bytes ≤ 8`, and `m.base % 16 = 0` without kernel-specific lemmas. -/
+theorem tma_place_aligned {m : TensorMap} {xs : List Int} {s : Addr} {idx a : Nat}
+    (hwf : m.wellFormed = true) (he8 : m.elem.bytes ≤ 8) (hbase16 : m.base % 16 = 0)
+    (hpl : (m.place xs s idx).1 = some a) :
+    a % m.elem.bytes = 0 :=
+  tma_gaddr_aligned hwf he8 hbase16 hpl
+
+/-- Unconditional finite upper bound on `a + m.elem.bytes` for every global address `a` produced
+    by `m.gaddr?` or `m.place` (zero `a < 2^64` assumption required!). -/
+def tmaAddrUpperBound (m : TensorMap) : Nat :=
+  m.base + m.dims.headD 0 * m.elem.bytes +
+    ((m.dims.drop 1).zip m.strides).foldl (fun acc (d, s) => acc + d * s) 0 + m.elem.bytes
+
+private theorem foldl_add_le_of_le :
+    ∀ (cs : List Int) (ds ss : List Nat) (acc₁ acc₂ : Nat),
+      cs.length = ds.length →
+      acc₁ ≤ acc₂ →
+      (cs.zip ds).all (fun p => decide (0 ≤ p.1 ∧ p.1 < (p.2 : Int))) = true →
+      (cs.zip ss).foldl (fun a (x, s) => a + x.toNat * s) acc₁ ≤
+        (ds.zip ss).foldl (fun a (d, s) => a + d * s) acc₂
+  | [], [], _, acc₁, acc₂, _, hacc, _ => hacc
+  | [], _ :: _, _, _, _, hlen, _, _ => by cases hlen
+  | _ :: _, [], _, _, _, hlen, _, _ => by cases hlen
+  | _ :: _, _ :: _, [], acc₁, acc₂, _, hacc, _ => hacc
+  | c :: cs, d :: ds, s :: ss, acc₁, acc₂, hlen, hacc, hall => by
+    simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hall
+    have hc_le : c.toNat ≤ d := by omega
+    have hstep : acc₁ + c.toNat * s ≤ acc₂ + d * s :=
+      Nat.add_le_add hacc (Nat.mul_le_mul_right s hc_le)
+    exact foldl_add_le_of_le cs ds ss (acc₁ + c.toNat * s) (acc₂ + d * s)
+      (Nat.succ.inj hlen) hstep hall.2
+
+/-- Every address `a` returned by `m.gaddr? c` satisfies `a + m.elem.bytes ≤ tmaAddrUpperBound m`
+    unconditionally (no `a < 2^64` hypothesis needed). -/
+theorem tma_gaddr_le_upperBound {m : TensorMap} {c : List Int} {a : Nat}
+    (hg : m.gaddr? c = some a) :
+    a + m.elem.bytes ≤ tmaAddrUpperBound m := by
+  unfold TensorMap.gaddr? at hg
+  split_ifs at hg with hcond
+  injection hg with ha; subst ha
+  rcases hcond with ⟨hlen, hall⟩
+  unfold tmaAddrUpperBound
+  cases hc : c with
+  | nil =>
+    cases hd : m.dims with
+    | nil => simp [hc, hd]
+    | cons _ _ => rw [hc, hd] at hlen; cases hlen
+  | cons c0 cs =>
+    cases hd : m.dims with
+    | nil => rw [hc, hd] at hlen; cases hlen
+    | cons d0 ds =>
+      rw [hc, hd] at hlen hall
+      simp only [List.zip_cons_cons, List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at hall
+      have hc0_le : c0.toNat ≤ d0 := by omega
+      have htail : (cs.zip m.strides).foldl (fun a (x, s) => a + x.toNat * s) 0 ≤
+          (ds.zip m.strides).foldl (fun a (d, s) => a + d * s) 0 :=
+        foldl_add_le_of_le cs ds m.strides 0 0 (Nat.succ.inj hlen) (le_refl 0) hall.2
+      simp only [List.headD_cons, List.drop_succ_cons, List.drop_zero]
+      have hhead : c0.toNat * m.elem.bytes ≤ d0 * m.elem.bytes :=
+        Nat.mul_le_mul_right m.elem.bytes hc0_le
+      exact Nat.add_le_add_right (Nat.add_le_add (Nat.add_le_add_left hhead m.base) htail) m.elem.bytes
+
+/-- Every address `a` returned by `(m.place xs s idx).1` satisfies `a + m.elem.bytes ≤ tmaAddrUpperBound m`. -/
+theorem tma_place_le_upperBound {m : TensorMap} {xs : List Int} {s : Addr} {idx a : Nat}
+    (hpl : (m.place xs s idx).1 = some a) :
+    a + m.elem.bytes ≤ tmaAddrUpperBound m :=
+  tma_gaddr_le_upperBound hpl
+
+/-- Finite upper bound across a list of tensor-map parameter offsets in launch `L`. -/
+def tmaListUpperBound {𝕜 : Type} (L : Launch 𝕜) (ps : List Nat) : Nat :=
+  ps.foldl (fun acc p => max acc (match L.tmaps p with | some m => tmaAddrUpperBound m | none => 0)) 0
+
+private theorem foldl_max_ge_init {α : Type} (f : α → Nat) :
+    ∀ (xs : List α) (init : Nat), init ≤ xs.foldl (fun acc x => max acc (f x)) init
+  | [], init => le_refl init
+  | x :: xs, init => Nat.le_trans (Nat.le_max_left init (f x)) (foldl_max_ge_init f xs _)
+
+private theorem foldl_max_ge_mem {α : Type} (f : α → Nat) :
+    ∀ {xs : List α} {x : α} (init : Nat), x ∈ xs → f x ≤ xs.foldl (fun acc y => max acc (f y)) init
+  | [], _, _, h => by cases h
+  | y :: ys, x, init, h => by
+    simp only [List.mem_cons] at h
+    rcases h with rfl | htl
+    · exact Nat.le_trans (Nat.le_max_right init (f x)) (foldl_max_ge_init f ys _)
+    · exact foldl_max_ge_mem f (max init (f y)) htl
+
+/-- Every global address written by any TMA store offset `p ∈ ps` in launch `L` is bounded by
+    `tmaListUpperBound L ps` — unconditionally proving the `far_witness` for `sgrid_footprint_of_fpExecB64`! -/
+theorem tmaListUpperBound_ge {𝕜 : Type} {L : Launch 𝕜} {ps : List Nat} {p : Nat} {m : TensorMap}
+    {xs : List Int} {s : Addr} {idx a : Nat}
+    (hp : p ∈ ps) (hm : L.tmaps p = some m) (hpl : (m.place xs s idx).1 = some a) :
+    a + m.elem.bytes ≤ tmaListUpperBound L ps := by
+  have h1 := tma_place_le_upperBound hpl
+  have h2 := foldl_max_ge_mem (fun q => match L.tmaps q with | some m => tmaAddrUpperBound m | none => 0) 0 hp
+  rw [hm] at h2
+  exact Nat.le_trans h1 h2
 
 end TensorLean.Spec.ConcreteHelpers

@@ -77,23 +77,23 @@ def stripCvt : SymTerm → SymTerm
 def extractAffineCounters (entryRegs stepRegs : SymRegs) : List AffineCounter :=
   stepRegs.map.toList.filterMap fun (k, stepVal) =>
     let initVal := entryRegs.map.getD k (.var (.initReg k.1 k.2))
-    if stepVal == initVal then none
+    if symTermFastEq stepVal initVal then none
     else
       match stepVal with
       | .app2 (.ibin .add _) a b =>
-        if a == initVal then some { regKey := k, init := initVal, step := b, stepZ := asConstInt? b }
-        else if b == initVal then some { regKey := k, init := initVal, step := a, stepZ := asConstInt? a }
+        if symTermFastEq a initVal then some { regKey := k, init := initVal, step := b, stepZ := asConstInt? b }
+        else if symTermFastEq b initVal then some { regKey := k, init := initVal, step := a, stepZ := asConstInt? a }
         else none
       | .app2 (.ibin .sub _) a b =>
-        if a == initVal then
+        if symTermFastEq a initVal then
           let negStep := match asConstInt? b with
             | some z => .const (-z)
             | none => SymTerm.mk2 (.zbin .sub .int) (.const 0) b
           some { regKey := k, init := initVal, step := negStep, stepZ := (asConstInt? b).map (-·) }
         else none
       | .app2 (.zbin .add _) a b =>
-        if a == initVal then some { regKey := k, init := initVal, step := b, stepZ := asConstInt? b }
-        else if b == initVal then some { regKey := k, init := initVal, step := a, stepZ := asConstInt? a }
+        if symTermFastEq a initVal then some { regKey := k, init := initVal, step := b, stepZ := asConstInt? b }
+        else if symTermFastEq b initVal then some { regKey := k, init := initVal, step := a, stepZ := asConstInt? a }
         else none
       | _ => none
 
@@ -105,42 +105,42 @@ def extractLoopReductions (entryRegs stepRegs : SymRegs) (counters : List Affine
     if counterKeys.contains k then none
     else
       let initVal := entryRegs.map.getD k (.var (.initReg k.1 k.2))
-      if stepVal == initVal then none
+      if symTermFastEq stepVal initVal then none
       else
         match stepVal with
         | .app2 (.fbin .add _ _) a b =>
-          if a == initVal then some { regKey := k, init := initVal, op := .radd, body := b }
-          else if b == initVal then some { regKey := k, init := initVal, op := .radd, body := a }
+          if symTermFastEq a initVal then some { regKey := k, init := initVal, op := .radd, body := b }
+          else if symTermFastEq b initVal then some { regKey := k, init := initVal, op := .radd, body := a }
           else none
         | .app2 (.fbin .sub _ _) a b =>
-          if a == initVal then
+          if symTermFastEq a initVal then
             some { regKey := k, init := initVal, op := .radd,
                    body := SymTerm.mk1 (.real .neg) b, negated := true }
           else none
         | .app3 (.ffma _ _) a b c =>
-          if c == initVal then
+          if symTermFastEq c initVal then
             some { regKey := k, init := initVal, op := .radd,
                    body := SymTerm.mk2 (.fbin .mul {} .f32) a b }
           else none
         | .app2 (.fbin .max _ _) a b =>
-          if a == initVal then some { regKey := k, init := initVal, op := .rmax, body := b }
-          else if b == initVal then some { regKey := k, init := initVal, op := .rmax, body := a }
+          if symTermFastEq a initVal then some { regKey := k, init := initVal, op := .rmax, body := b }
+          else if symTermFastEq b initVal then some { regKey := k, init := initVal, op := .rmax, body := a }
           else none
         | .app2 (.fbin .min _ _) a b =>
-          if a == initVal then some { regKey := k, init := initVal, op := .rmin, body := b }
-          else if b == initVal then some { regKey := k, init := initVal, op := .rmin, body := a }
+          if symTermFastEq a initVal then some { regKey := k, init := initVal, op := .rmin, body := b }
+          else if symTermFastEq b initVal then some { regKey := k, init := initVal, op := .rmin, body := a }
           else none
         | .app2 (.ibin .add _) a b =>
-          if a == initVal then some { regKey := k, init := initVal, op := .iadd, body := b }
-          else if b == initVal then some { regKey := k, init := initVal, op := .iadd, body := a }
+          if symTermFastEq a initVal then some { regKey := k, init := initVal, op := .iadd, body := b }
+          else if symTermFastEq b initVal then some { regKey := k, init := initVal, op := .iadd, body := a }
           else none
         | .app2 (.ibin .max _) a b =>
-          if a == initVal then some { regKey := k, init := initVal, op := .imax, body := b }
-          else if b == initVal then some { regKey := k, init := initVal, op := .imax, body := a }
+          if symTermFastEq a initVal then some { regKey := k, init := initVal, op := .imax, body := b }
+          else if symTermFastEq b initVal then some { regKey := k, init := initVal, op := .imax, body := a }
           else none
         | .app2 (.ibin .min _) a b =>
-          if a == initVal then some { regKey := k, init := initVal, op := .imin, body := b }
-          else if b == initVal then some { regKey := k, init := initVal, op := .imin, body := a }
+          if symTermFastEq a initVal then some { regKey := k, init := initVal, op := .imin, body := b }
+          else if symTermFastEq b initVal then some { regKey := k, init := initVal, op := .imin, body := a }
           else none
         | _ => none
 
@@ -215,6 +215,33 @@ def inferTripCount (exitCond : SymTerm) (counters : List AffineCounter) : Option
         else none
       | none => none
 
+/-- Bounded structural equality on `SymTerm` so huge shared `selp`/butterfly DAGs never blow up. -/
+private def termEqBounded : Nat → SymTerm → SymTerm → Bool
+  | 0, _, _ => false
+  | _, .const a, .const b => a == b
+  | _, .var a, .var b => a == b
+  | _, .unknown, .unknown => true
+  | n + 1, .app1 f₁ a₁, .app1 f₂ a₂ => f₁ == f₂ && termEqBounded n a₁ a₂
+  | n + 1, .app2 f₁ a₁ b₁, .app2 f₂ a₂ b₂ => f₁ == f₂ && termEqBounded n a₁ a₂ && termEqBounded n b₁ b₂
+  | n + 1, .app3 f₁ a₁ b₁ c₁, .app3 f₂ a₂ b₂ c₂ =>
+    f₁ == f₂ && termEqBounded n a₁ a₂ && termEqBounded n b₁ b₂ && termEqBounded n c₁ c₂
+  | _, _, _ => false
+
+/-- Bounded subterm replacement (`fuel` depth cap) to prevent exponential traversal of shared DAGs. -/
+def replaceSubtermBounded (needle repl : SymTerm) (t : SymTerm) (fuel : Nat := 32) : SymTerm :=
+  let rec go (f : Nat) (cur : SymTerm) : SymTerm :=
+    if termEqBounded 16 cur needle then repl
+    else
+      match f with
+      | 0 => cur
+      | f' + 1 =>
+        match cur with
+        | .app1 fn a => SymTerm.mk1 fn (go f' a)
+        | .app2 fn a b => SymTerm.mk2 fn (go f' a) (go f' b)
+        | .app3 fn a b c => SymTerm.mk3 fn (go f' a) (go f' b) (go f' c)
+        | _ => cur
+  go fuel t
+
 /-- Substitute every affine counter's initial symbolic term inside `body` with its
     iteration-`k` formula `init + k * step` (where `k = Var.bound depth`). -/
 def parameterizeBodyByIter (depth : Nat) (counters : List AffineCounter) (body : SymTerm) : SymTerm :=
@@ -230,7 +257,7 @@ def parameterizeBodyByIter (depth : Nat) (counters : List AffineCounter) (body :
         match asConstInt? c.init with
         | some 0 => scaled
         | _ => SymTerm.mk2 (.zbin .add .int) c.init scaled
-    acc.replaceSubterm c.init iterExpr
+    replaceSubtermBounded c.init iterExpr acc
 
 /-- Synthesize an upstream `Reconstruct.FootprintCert.FpLoopHint` for a loop from its
     affine induction counters (`invModified` maps each modified counter to `init + iter * step`). -/

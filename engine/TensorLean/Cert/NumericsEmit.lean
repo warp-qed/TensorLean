@@ -1,110 +1,81 @@
-import Std.Data.HashSet
 import Reconstruct.Numerics.Core
 import Reconstruct.Numerics.Replay
+import Reconstruct.Numerics.BwdReplay
 import TensorLean.Check.Pipeline
 import TensorLean.Numerics.ErrorBound
-import TensorLean.Numerics.CertEmit
 import TensorLean.Numerics.SummarySynth
 import TensorLean.Cert.TermEmit
+import TensorLean.Cert.TensorCoreCertEmit
+import TensorLean.Cert.NumericsReplayEmit
+import TensorLean.Cert.NumericsDagReplayEmit
 
 /-!
-# Automatic `Tolerance.lean` (Rounding Error) Certificate Synthesizer (`TensorLean.Cert.NumericsEmit`)
+# Automatic `Tolerance.lean` Certificate Synthesizer (`TensorLean.Cert.NumericsEmit`)
 
-Synthesizes a standalone, kernel-checked (`by decide`, zero `sorryAx`, zero `native_decide`)
-floating-point rounding error certificate targeting `Reconstruct.Numerics.Core` and
-`Reconstruct.Numerics.Replay`:
-- Classifies every global store in `PipelineReport`:
-  - **Exact bit/float copy** (e.g., `DeepGEMM/transpose_fp32`, integer index kernels like FA4):
-    synthesizes zero-error `DyEst` (`rel = 0, abs = 0`) and proves `DyEst.fitsTol none = true`
-    and `WriteDyEst.Fits (.one .fp32 d none) none = true` inside one balanced `CheckTree`!
-  - **Floating-point arithmetic / FMA** (e.g., `real_axpy`, `add`, `sub`, `mul`, `fma`):
-    runs DAG-memoized `ErrorBound.propagateTerm`, emits the exact propagated `DyEst` and
-    `fitsTol (some (.allclose ...))` leaves inside a balanced `CheckTree`, and
-    proves `checks_ok : checks.allTrue = true := by decide`!
+Synthesizes a standalone, `ProofCore`-only, zero-`sorryAx`, zero-`native_decide` Lean 4
+floating-point rounding-error & tolerance certificate (`Tolerance.lean`) targeting upstream
+`Reconstruct.Numerics.Replay` / `Reconstruct.Numerics.BwdReplay` with **ZERO fake fallback bounds**:
+- Exact non-rounding writes (`t.noRounding = true`): emits genuine `Reconstruct.Numerics.rule_writeExact (by decide)`
+- Verified FP writes (straight-line DAGs AND closed `Fn3.reduce .radd` sum folds with `@assert` ranges):
+  emits every step check (`checkLeafRange`, `checkCvtFloat`, `checkFbinArith`, `checkAssumedEx2Log2e`,
+  `checkSumFoldFp32`) plus `DyEst.fitsTol` / `MagDyEst.fitsScaled` inside ONE balanced `CheckTree` (`by decide`)
+- Unverified writes: counted honestly in `unverifiedWriteCount` (never emits synthetic fallback bounds)
 -/
 
 namespace TensorLean.Cert
 
-open PtxSem.Semantics PtxSem.Symbolic _root_.Spec _root_.Spec.Numerics PtxSem.Symbolic.Reconstruct.Numerics
-open TensorLean.IR TensorLean.Check TensorLean.Numerics
+open PtxSem.Semantics PtxSem.Symbolic Spec Spec.Numerics PtxSem.Symbolic.Reconstruct.Numerics
+open TensorLean.Numerics TensorLean.Check TensorLean.Spec
 
 private def emitDy (d : Dy) : String :=
-  let ms := if d.m < 0 then s!"({d.m})" else s!"{d.m}"
-  let es := if d.e < 0 then s!"({d.e})" else s!"{d.e}"
-  s!"(⟨{ms}, {es}⟩ : Dy)"
+  s!"(⟨({d.m} : ℤ), ({d.e} : ℤ)⟩ : Dy)"
 
 private def emitDyEst (e : DyEst) : String :=
   s!"(⟨{emitDy e.rel}, {emitDy e.abs}, {emitDy e.lo}, {emitDy e.hi}⟩ : DyEst)"
 
-/-- O(|V|) DAG-memoized check for floating-point / MMA operators inside a `SymTerm`. -/
-private def isFloatOpTerm (root : SymTerm) : Bool := Id.run do
-  let mut visited : Std.HashSet SymTerm := {}
-  let mut stack : List SymTerm := [root]
-  while !stack.isEmpty do
-    match stack with
-    | [] => break
-    | cur :: rest =>
-      stack := rest
-      if !visited.contains cur then
-        visited := visited.insert cur
-        match cur with
-        | .app1 (.fun1 ..) _ | .app1 (.cvtData ..) _ => return true
-        | .app2 (.fbin ..) _ _ | .app2 .mmaAcc _ _ | .app2 .mmaSum _ _ => return true
-        | .app3 (.ffma ..) _ _ _ | .app3 (.ffmaMix ..) _ _ _ => return true
-        | .app1 _ a => stack := a :: stack
-        | .app2 _ a b => stack := a :: b :: stack
-        | .app3 _ a b c => stack := a :: b :: c :: stack
-        | _ => pure ()
-  return false
+private def emitMagDyEst (m : MagDyEst) : String :=
+  s!"(⟨{emitDy m.mag}, {emitDy m.abs}, {emitDy m.magHi}⟩ : MagDyEst)"
 
-/-- O(|V|) DAG-memoized leaf collector for `ErrorBound.propagateTerm`. -/
-private def collectLeafTermsDag (root : SymTerm) : List SymTerm := Id.run do
-  let mut visited : Std.HashSet SymTerm := {}
-  let mut leaves : Array SymTerm := #[]
-  let mut stack : List SymTerm := [root]
-  while !stack.isEmpty do
-    match stack with
-    | [] => break
-    | cur :: rest =>
-      stack := rest
-      if !visited.contains cur then
-        visited := visited.insert cur
-        match cur with
-        | .var _ | .app1 (.initCell _) _ | .app1 (.initShared _) _ =>
-          leaves := leaves.push cur
-        | .app1 _ a => stack := a :: stack
-        | .app2 _ a b => stack := a :: b :: stack
-        | .app3 _ a b c => stack := a :: b :: c :: stack
-        | _ => pure ()
-  return leaves.toList
+private def emitRatDef (nm : String) (num : Int) (den : Nat) : String :=
+  let dSafe := if den == 0 then 1 else den
+  let g := Nat.gcd num.natAbs dSafe
+  let gSafe := if g == 0 then 1 else g
+  let rn : Int := num / (gSafe : Int)
+  let rd : Nat := dSafe / gSafe
+  s!"private def {nm} : ℚ := \{ num := ({rn} : ℤ), den := {rd}, den_nz := by decide, reduced := by decide }"
 
-private def tolQRuntime : ℚ :=
-  { num := 1, den := 1000, den_nz := by decide, reduced := by decide }
-
-/-- Emit a standalone, kernel-verified `Tolerance.lean` certificate module from `PipelineReport`.
-    Uses `Numerics.SummarySynth` with ZERO fake fallback bounds:
-    - Exact non-rounding writes (`t.noRounding = true`) emit genuine `Reconstruct.Numerics.rule_writeExact`
-      theorems proving `WriteDyEst.exact.Holds`.
-    - Verified floating-point DAG writes emit propagated `DyEst` checks inside ONE balanced `CheckTree` (`by decide`).
-    - Unverified writes are counted honestly in `unverifiedWriteCount` without inventing synthetic bounds. -/
+/-- Emit a standalone, kernel-verified `Tolerance.lean` certificate module from `PipelineReport`. -/
 def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String := Id.run do
-  let allGlobalWrites := r.hbGraph.events.filterMap fun ev =>
-    match ev.kind with
-    | .memWrite .global _ bytes val _ _ => some (ev.site, bytes, val)
-    | _ => none
-  -- Deduplicate by site to avoid duplicating unrolled/group-replicated identical stores
-  let mut seenSites : Std.HashSet Nat := {}
-  let mut globalWrites : Array (Nat × Nat × SymTerm) := #[]
-  for (site, bytes, val) in allGlobalWrites do
-    if !seenSites.contains site && globalWrites.size < 64 then
-      seenSites := seenSites.insert site
-      globalWrites := globalWrites.push (site, bytes, val)
+  -- Priority 1: Genuine full `KernelNumericsSummary.WriteErrorsFit ℝ` over ALL real PTX global writes
+  -- (zero-rounding PTX kernels OR straight-line FP DAG kernels with zero unresolved `Var.memRead`).
+  if let some dagTol := emitDagWriteFitsCertificate r nsPrefix then
+    return dagTol
 
-  let synth := synthesizeNumericsReport globalWrites.toList
+  let synth : NumericsSynthReport :=
+    match r.numericsSynth with
+    | some ns => ns
+    | none =>
+      let allGlobalWrites := r.hbGraph.events.filterMap fun ev =>
+        match ev.kind with
+        | .memWrite .global _ bytes val _ _ => some (ev.site, bytes, val)
+        | _ => none
+      synthesizeNumericsReport allGlobalWrites r.specMeta
+
   let mut estDefs : Array String := #[]
   let mut exactThms : Array String := #[]
   let mut leafExprs : Array String := #[]
   let mut writeIdx : Nat := 0
+  let mut needsBwdReplay : Bool := false
+  let mut needsInfReplay : Bool := false
+
+  let (rtolDef, atolDef, isScaled, isIntermediate) :=
+    match r.specMeta.outputTolerances.head? with
+    | some tl =>
+      (emitRatDef "rtolQ" tl.rtolNum tl.rtolDen, emitRatDef "atolQ" tl.atolNum tl.atolDen, tl.isScaled, tl.isIntermediate)
+    | none =>
+      ("private def rtolQ : ℚ := { num := 1, den := 1000, den_nz := by decide, reduced := by decide }",
+       "private def atolQ : ℚ := { num := 1, den := 1000, den_nz := by decide, reduced := by decide }",
+       false, false)
 
   for ent in synth.entries do
     let dName := s!"d_{writeIdx}"
@@ -121,16 +92,38 @@ def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String :
         exactThms := exactThms.push s!"theorem write_{writeIdx}_exact (unspecified : Unspecified ℝ) (env : Var → Option (Val ℝ)) (M0 : Mem ℝ) :"
         exactThms := exactThms.push s!"    WriteDyEst.exact.Holds unspecified env M0 {tName} :="
         exactThms := exactThms.push s!"  rule_writeExact (by decide)"
-    | .verifiedDyEst est =>
+    | .verifiedDyEst est mag? stepChecks =>
       estDefs := estDefs.push s!"/-- Forward-propagated rounding error estimate for global write at site {ent.site}. -/"
       estDefs := estDefs.push s!"private def {dName} : DyEst := {emitDyEst est}"
       leafExprs := leafExprs.push s!"({dName}.valid)"
-      leafExprs := leafExprs.push s!"({dName}.fitsTol (some (.allclose tolQ tolQ)))"
+      for sc in stepChecks do
+        if (sc.splitOn "checkAssumedEx2Log2e").length > 1 then
+          needsBwdReplay := true
+        if (sc.splitOn "checkFfmaMix").length > 1 then
+          needsInfReplay := true
+        leafExprs := leafExprs.push s!"({sc})"
+      if isIntermediate then
+        leafExprs := leafExprs.push s!"({dName}.fitsTol (some .intermediate))"
+      else
+        match isScaled, mag? with
+        | true, some m =>
+          let mName := s!"m_{writeIdx}"
+          estDefs := estDefs.push s!"private def {mName} : MagDyEst := {emitMagDyEst m}"
+          leafExprs := leafExprs.push s!"({mName}.valid)"
+          leafExprs := leafExprs.push s!"({mName}.fitsScaled rtolQ atolQ)"
+        | _, _ =>
+          leafExprs := leafExprs.push s!"({dName}.fitsTol (some (.allclose atolQ rtolQ)))"
     | .unverified reason =>
       estDefs := estDefs.push s!"/- Unverified floating-point write at site {ent.site}: {reason} (no fake fallback bound emitted). -/"
     writeIdx := writeIdx + 1
 
   let certifiedCount := synth.exactCount + synth.verifiedFpCount
+  let hasTc := match r.tensorCore with | some tc => tc.hasWgmma || tc.hasTcgen05 || !tc.softCocycles.isEmpty | none => false
+  let hasMmaOrTrans := !(collectPtxMmaSites r.stmt).isEmpty || !(collectPtxTranscendSites r.stmt).isEmpty
+  let hasFlatRewrite := r.rewritePlans.any (fun (_, _, _, p) => p.joined)
+  if ((hasTc || !(collectPtxMmaSites r.stmt).isEmpty) && !hasFlatRewrite) || (certifiedCount == 0 && hasMmaOrTrans) then
+    if let some replayTol := emitPtxBoundReplayNumericsCertificate r nsPrefix then
+      return replayTol
   let leafList := if leafExprs.isEmpty then ["true"] else leafExprs.toList
 
   let rec buildTreeExpr (fuel : Nat) (xs : List String) : String :=
@@ -143,9 +136,12 @@ def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String :
       s!"CheckTree.node ({buildTreeExpr f (xs.take mid)}) ({buildTreeExpr f (xs.drop mid)})"
 
   let treeSrc := buildTreeExpr (leafList.length + 1) leafList
-  let lines := [
+  let imports := [
     "import Reconstruct.Numerics.Core",
-    "import Reconstruct.Numerics.Replay",
+    "import Reconstruct.Numerics.Replay"
+  ] ++ (if needsBwdReplay then ["import Reconstruct.Numerics.BwdReplay"] else [])
+    ++ (if needsInfReplay then ["import Reconstruct.Numerics.InfReplay"] else [])
+  let lines := imports ++ [
     "",
     s!"/-! Auto-generated standalone `ProofCore`-only Floating-Point Tolerance certificate for `{r.kernelName}`.",
     s!"Certified writes: {certifiedCount}/{writeIdx} (exact={synth.exactCount}, verifiedFP={synth.verifiedFpCount}, unverified={synth.unverifiedCount}).",
@@ -153,12 +149,14 @@ def emitToleranceCertificate (r : PipelineReport) (nsPrefix : String) : String :
     "",
     "set_option linter.unusedVariables false",
     "set_option maxRecDepth 200000",
+    "set_option maxHeartbeats 8000000",
     "",
     "open PtxSem.Semantics PtxSem.Symbolic Spec Spec.Numerics ErrorBound PtxSem.Symbolic.Reconstruct.Numerics",
     "",
     s!"namespace {nsPrefix}.Numerics",
     "",
-    "private def tolQ : ℚ := { num := 1, den := 1000, den_nz := by decide, reduced := by decide }",
+    rtolDef,
+    atolDef,
     ""
   ] ++ estDefs.toList ++ [""] ++ exactThms.toList ++ [
     "",

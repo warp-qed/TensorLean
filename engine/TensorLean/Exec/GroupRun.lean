@@ -133,18 +133,28 @@ def extractInstrEvents (groupId nextId loopDepth : Nat) (loopSites : List Nat)
     [mk 0 (.cpAsyncWait n)]
   | .cpAsyncWaitAll =>
     [mk 0 .cpAsyncCommit, mk 1 (.cpAsyncWait 0)]
-  | .wgmma shape _ _ _ _ _ _ _ _ _ =>
-    [mk 0 (.wgmmaIssue 0 shape)]
+  | .wgmma shape ty d a bDesc _ _ _ transA transB =>
+    let aDesc? := match a with
+      | .desc op => some (regs.opnd op)
+      | .regs _ => none
+    [mk 0 (.wgmmaIssue 0 shape d.length aDesc? (regs.opnd bDesc) transA transB ty.a.bytes ty.b.bytes)]
   | .wgmmaCommit =>
     [mk 0 (.wgmmaCommit 0)]
   | .wgmmaWait n =>
     [mk 0 (.wgmmaWait 0 n)]
-  | .tcMma _ _ d _ bDesc idesc _ _ _ _ =>
-    [mk 0 (.tcMmaIssue (regs.addr d) (regs.opnd bDesc) (regs.opnd idesc))]
+  | .tcMma _ _ d a bDesc idesc _ _ _ _ =>
+    let aDesc? := match a with
+      | .desc op => some (regs.opnd op)
+      | .tmem addr => some (regs.addr addr)
+    [mk 0 (.tcMmaIssue (regs.addr d) (regs.opnd bDesc) (regs.opnd idesc) aDesc?)]
   | .tcCommit _ mbar _ =>
     [mk 0 (.tcCommit (regs.addr mbar))]
   | .tcWait ld =>
     [mk 0 (.tcWait ld)]
+  | .stmatrix isTrans srcs _ addr =>
+    [mk 0 (.stmatrix isTrans (regs.addr addr) srcs.length)]
+  | .ldmatrix isTrans dsts addr =>
+    [mk 0 (.ldmatrix isTrans (regs.addr addr) dsts.length)]
   | .clusterArrive relaxed =>
     [mk 0 (.clusterArrive relaxed)]
   | .clusterWait =>
@@ -160,30 +170,86 @@ private def firstSiteOf : Stmt → Nat
   | .ite _ s₁ s₂ => let a := firstSiteOf s₁; if a != 0 then a else firstSiteOf s₂
   | .doWhile body _ => firstSiteOf body
 
+private unsafe def symTermPtrEqImpl (a b : SymTerm) : Bool :=
+  ptrAddrUnsafe a == ptrAddrUnsafe b
+
+@[implemented_by symTermPtrEqImpl]
+private def symTermPtrEq (_ _ : SymTerm) : Bool := false
+
+/-- O(1) pointer-short-circuited bounded structural equality on `SymTerm` (prevents $2^d$ DAG traversals). -/
+def symTermFastEq (a b : SymTerm) (fuel : Nat := 12) : Bool :=
+  if symTermPtrEq a b then true
+  else
+    match fuel with
+    | 0 => false
+    | f' + 1 =>
+      match a, b with
+      | .const x, .const y => x == y
+      | .var x, .var y => x == y
+      | .unknown, .unknown => true
+      | .app1 f₁ x₁, .app1 f₂ x₂ => f₁ == f₂ && symTermFastEq x₁ x₂ f'
+      | .app2 f₁ x₁ y₁, .app2 f₂ x₂ y₂ =>
+        f₁ == f₂ && symTermFastEq x₁ x₂ f' && symTermFastEq y₁ y₂ f'
+      | .app3 f₁ x₁ y₁ z₁, .app3 f₂ x₂ y₂ z₂ =>
+        f₁ == f₂ && symTermFastEq x₁ x₂ f' && symTermFastEq y₁ y₂ f' && symTermFastEq z₁ z₂ f'
+      | _, _ => false
+
+/-- Fast `SymRegs.merge` that short-circuits pointer-identical unchanged registers in O(1) time
+    instead of invoking unbounded structural `BEq` inside `SymTerm.mk3 .selp`. -/
+def fastMergeRegs (c : SymTerm) (a b : SymRegs) : SymRegs := Id.run do
+  if c == .const 1 then return a
+  if c == .const 0 then return b
+  let mut m := a.map
+  for (k, vA) in a.map.toList do
+    let vB := b.map.getD k (.var (.initReg k.1 k.2))
+    if !symTermFastEq vA vB then
+      m := m.insert k (.app3 .selp c vA vB)
+  for (k, vB) in b.map.toList do
+    if !a.map.contains k then
+      let vA : SymTerm := .var (.initReg k.1 k.2)
+      if !symTermFastEq vA vB then
+        m := m.insert k (.app3 .selp c vA vB)
+  pure { a with map := m }
+
+/-- Fast check whether a `SymTerm` mentions any thread-varying special register (`tid`, `laneid`, etc.). -/
+private def termMentionsThread : Nat → SymTerm → Bool
+  | 0, _ => true
+  | _, .var .tid => true
+  | _, .var (.sreg .tidX) | _, .var (.sreg .tidY) | _, .var (.sreg .tidZ)
+  | _, .var (.sreg .laneid) => true
+  | n + 1, .app1 _ a => termMentionsThread n a
+  | n + 1, .app2 _ a b => termMentionsThread n a || termMentionsThread n b
+  | n + 1, .app3 _ a b c => termMentionsThread n a || termMentionsThread n b || termMentionsThread n c
+  | _, _ => false
+
 /-- Mutable execution state for one active `ThreadGroup`. -/
 private structure ExecState where
   group      : ThreadGroup
   regs       : SymRegs
-  events     : List SymEvent := []
-  loops      : List LoopSummaryStub := []
+  events     : Array SymEvent := #[]
+  loops      : Array LoopSummaryStub := #[]
   nextEvId   : Nat := 0
   loopDepth  : Nat := 0
   loopSites  : List Nat := []
 
 /-- Partition threads into `(trueThreads, falseThreads)` when `cond` is purely thread-dependent. -/
 private def splitThreadsOnCond (cond : SymTerm) (threads : List Nat) : Option (List Nat × List Nat) :=
-  match byValue cond threads with
-  | none => none
-  | some classes =>
-    let tSide := classes.foldl (init := []) fun acc (v, ts) =>
-      match v with
-      | .const 1 => acc ++ ts
-      | _ => acc
-    let fSide := classes.foldl (init := []) fun acc (v, ts) =>
-      match v with
-      | .const 0 => acc ++ ts
-      | _ => acc
-    if tSide.length + fSide.length == threads.length then some (tSide, fSide) else none
+  if cond == .const 1 then some (threads, [])
+  else if cond == .const 0 then some ([], threads)
+  else if !termMentionsThread 24 cond then none
+  else
+    match byValue cond threads with
+    | none => none
+    | some classes =>
+      let tSide := classes.foldl (init := []) fun acc (v, ts) =>
+        match v with
+        | .const 1 => acc ++ ts
+        | _ => acc
+      let fSide := classes.foldl (init := []) fun acc (v, ts) =>
+        match v with
+        | .const 0 => acc ++ ts
+        | _ => acc
+      if tSide.length + fSide.length == threads.length then some (tSide, fSide) else none
 
 /-- Symbolically execute a structured `Stmt` for a list of active thread groups. -/
 def runStmt (L : Launch Unit) : Stmt → List ExecState → Nat → (List ExecState × Nat)
@@ -195,13 +261,22 @@ def runStmt (L : Launch Unit) : Stmt → List ExecState → Nat → (List ExecSt
       let regs' := match gi.guard with
         | none => stepped
         | some ig =>
-          match SymRegs.decidedAtThreads st.group.threads (st.regs.guard ig) with
+          let rawG := st.regs.guard ig
+          match rawG with
           | .const 1 => stepped
           | .const 0 => st.regs
-          | cond => SymRegs.merge cond stepped st.regs
+          | _ =>
+            if !termMentionsThread 24 rawG then
+              fastMergeRegs rawG stepped st.regs
+            else
+              match SymRegs.decidedAtThreads st.group.threads rawG with
+              | .const 1 => stepped
+              | .const 0 => st.regs
+              | cond => fastMergeRegs cond stepped st.regs
+      let evArr := evs.foldl (init := st.events) (·.push ·)
       { st with
         regs := regs'
-        events := st.events ++ evs
+        events := evArr
         nextEvId := st.nextEvId + evs.length }
     (states', nextGid)
   | .seq s₁ s₂, states, nextGid =>
@@ -221,23 +296,23 @@ def runStmt (L : Launch Unit) : Stmt → List ExecState → Nat → (List ExecSt
         let (outF, gid') := runStmt L s₂ [stF] gid
         (acc ++ outF, gid')
       | some (tThreads, fThreads) =>
-        if gid ≥ 24 then
+        if gid ≥ 16 || acc.length ≥ 16 then
           -- Group-split budget reached: fall back to data-dependent merge
-          let stT := { st with group := { st.group with guard := conjoinGuard st.group.guard cond }, events := [] }
-          let stF := { st with group := { st.group with guard := conjoinGuard st.group.guard (negateGuard cond) }, events := [] }
+          let stT := { st with group := { st.group with guard := conjoinGuard st.group.guard cond }, events := #[], loops := #[] }
+          let stF := { st with group := { st.group with guard := conjoinGuard st.group.guard (negateGuard cond) }, events := #[], loops := #[] }
           let (outT, gid₁) := runStmt L s₁ [stT] gid
           let (outF, gid₂) := runStmt L s₂ [stF] gid₁
           match outT, outF with
-          | [rT], [rF] =>
+          | rT :: _, rF :: _ =>
             let merged : ExecState := {
               st with
-              regs := SymRegs.merge cond rT.regs rF.regs
-              events := st.events ++ rT.events ++ rF.events
-              loops := st.loops ++ rT.loops ++ rF.loops
+              regs := fastMergeRegs cond rT.regs rF.regs
+              events := (outT ++ outF).foldl (init := st.events) fun a x => a ++ x.events
+              loops := (outT ++ outF).foldl (init := st.loops) fun a x => a ++ x.loops
               nextEvId := max rT.nextEvId rF.nextEvId
             }
             (acc ++ [merged], gid₂)
-          | _, _ => (acc ++ outT ++ outF, gid₂)
+          | _, _ => (acc ++ [st], gid₂)
         else
           -- Thread-group split (e.g., producer warp vs consumer warps)
           let stT : ExecState := {
@@ -253,28 +328,43 @@ def runStmt (L : Launch Unit) : Stmt → List ExecState → Nat → (List ExecSt
           (acc ++ outT ++ outF, gid₂)
       | none =>
         -- Data-dependent branch: execute both arms under refined guards and merge registers
-        let stT := { st with group := { st.group with guard := conjoinGuard st.group.guard cond }, events := [] }
-        let stF := { st with group := { st.group with guard := conjoinGuard st.group.guard (negateGuard cond) }, events := [] }
+        let stT := { st with group := { st.group with guard := conjoinGuard st.group.guard cond }, events := #[], loops := #[] }
+        let stF := { st with group := { st.group with guard := conjoinGuard st.group.guard (negateGuard cond) }, events := #[], loops := #[] }
         let (outT, gid₁) := runStmt L s₁ [stT] gid
         let (outF, gid₂) := runStmt L s₂ [stF] gid₁
         match outT, outF with
         | [rT], [rF] =>
           let merged : ExecState := {
             st with
-            regs := SymRegs.merge cond rT.regs rF.regs
+            regs := fastMergeRegs cond rT.regs rF.regs
             events := st.events ++ rT.events ++ rF.events
             loops := st.loops ++ rT.loops ++ rF.loops
             nextEvId := max rT.nextEvId rF.nextEvId
           }
           (acc ++ [merged], gid₂)
-        | _, _ => (acc ++ outT ++ outF, gid₂)
+        | rT :: _, rF :: _ =>
+          -- Prevent exponential group multiplication when an inner arm split threads
+          if gid₂ ≥ 16 || acc.length + outT.length + outF.length > 16 then
+            let merged : ExecState := {
+              st with
+              regs := fastMergeRegs cond rT.regs rF.regs
+              events := (outT ++ outF).foldl (init := st.events) fun a x => a ++ x.events
+              loops := (outT ++ outF).foldl (init := st.loops) fun a x => a ++ x.loops
+              nextEvId := max rT.nextEvId rF.nextEvId
+            }
+            (acc ++ [merged], gid₂)
+          else
+            let restore (xs : List ExecState) := xs.map fun x =>
+              { x with events := st.events ++ x.events, loops := st.loops ++ x.loops }
+            (acc ++ restore outT ++ restore outF, gid₂)
+        | _, _ => (acc ++ [st], gid₂)
   | .doWhile body c, states, nextGid =>
     let headerSite := firstSiteOf body
     states.foldl (init := ([], nextGid)) fun (acc, gid) st =>
       let bodyInit : ExecState := {
         st with
-        events := []
-        loops := []
+        events := #[]
+        loops := #[]
         loopDepth := st.loopDepth + 1
         loopSites := st.loopSites ++ [headerSite]
       }
@@ -284,14 +374,14 @@ def runStmt (L : Launch Unit) : Stmt → List ExecState → Nat → (List ExecSt
           groupId := bs.group.id
           headerSite := headerSite
           condGuard := c
-          bodyEvents := bs.events
+          bodyEvents := bs.events.toList
           entryRegs := st.regs
           stepRegs := bs.regs
           exitCond := bs.regs.guard c
         }
         { bs with
           events := st.events ++ bs.events
-          loops := st.loops ++ bs.loops ++ [stub]
+          loops := (st.loops ++ bs.loops).push stub
           loopDepth := st.loopDepth
           loopSites := st.loopSites }
       (acc ++ out', gid')
@@ -322,7 +412,7 @@ def runKernel (ctx : AnalysisCtx) : RunResult := Id.run do
     for ev in st.events do
       evs := evs.push { ev with id := nextEvId, groupId := gid }
       nextEvId := nextEvId + 1
-    let loops := st.loops.map fun lp =>
+    let loops := st.loops.toList.map fun lp =>
       { lp with
         groupId := gid
         bodyEvents := lp.bodyEvents.map fun bev => { bev with groupId := gid } }

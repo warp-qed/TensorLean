@@ -1,4 +1,5 @@
 import Reconstruct.FootprintCert
+import Reconstruct.FootprintCertT
 import TensorLean.Cert.TermEmit
 import TensorLean.Spec.Discovery
 
@@ -23,7 +24,14 @@ Synthesizes a standalone, zero-`sorryAx`, zero-`native_decide` end-to-end
 namespace TensorLean.Cert
 
 open PtxSem.Semantics PtxSem.Symbolic PtxSem.Symbolic.Reconstruct.FootprintCert
+open PtxSem.Symbolic.Reconstruct.FootprintCertT
 open TensorLean.Spec
+
+/-- Kind of recognized `idx = ctaid.x * B + tid.x` linear index expression. -/
+inductive AffineIdxKind where
+  | madLo (bIdx : Basic)
+  | shlOr (shiftBits : Nat)
+  deriving Repr, DecidableEq
 
 /-- Kind of recognized `idx < N` guard in a 1D affine store. -/
 inductive AffineGuardKind where
@@ -32,11 +40,11 @@ inductive AffineGuardKind where
   | lt (bCmp : Basic)
   deriving Repr, DecidableEq
 
-/-- Structural plan recognized purely from `fpExecStmt` AST + `OfficialSpecInfo` (no kernel names). -/
+/-- Structural plan recognized purely from `fpExecStmtT` AST + `OfficialSpecInfo` (no kernel names). -/
 inductive GenericFramePlan where
   | affine1D
       (blockX       : Nat)
-      (bIdx         : Basic)
+      (idxKind      : AffineIdxKind)
       (guardKind    : AffineGuardKind)
       (bMul         : Basic)
       (bAdd         : Basic)
@@ -84,13 +92,21 @@ private def lookupBindingParam (sp : OfficialSpecInfo) (varName : String) :
     | none => none
     | some ((_, baseOff, _), pIdx) => some (pIdx, subOff, baseOff + subOff, tyExpr)
 
-/-- Match `mad.lo(ctaid.x, B, tid.x)` with constant block width `B`. -/
-private def matchMadIdx (t : SymTerm) (B : Nat) : Option Basic :=
+/-- Match `mad.lo(ctaid.x, B, tid.x)` or `(ctaid.x << k) | tid.x` with `B = 2^k`. -/
+private def matchLinearIdx (t : SymTerm) (B : Nat) : Option AffineIdxKind :=
   match t with
   | .app3 (.madLo ⟨bIdx, .w32⟩) (.var (.sreg .ctaidX)) (.const cB) (.var (.sreg .tidX)) =>
-    if cB == (B : Int) then some bIdx else none
+    if cB == (B : Int) then some (.madLo bIdx) else none
   | .app3 (.madLo ⟨bIdx, .w32⟩) (.const cB) (.var (.sreg .ctaidX)) (.var (.sreg .tidX)) =>
-    if cB == (B : Int) then some bIdx else none
+    if cB == (B : Int) then some (.madLo bIdx) else none
+  | .app2 (.ibin .or ⟨.b, .w32⟩)
+      (.app2 (.shl ⟨.b, .w32⟩) (.var (.sreg .ctaidX)) (.const k))
+      (.var (.sreg .tidX)) =>
+    if 0 ≤ k && k ≤ 31 && (2 ^ k.toNat == B) then some (.shlOr k.toNat) else none
+  | .app2 (.ibin .or ⟨.b, .w32⟩)
+      (.var (.sreg .tidX))
+      (.app2 (.shl ⟨.b, .w32⟩) (.var (.sreg .ctaidX)) (.const k)) =>
+    if 0 ≤ k && k ≤ 31 && (2 ^ k.toNat == B) then some (.shlOr k.toNat) else none
   | _ => none
 
 /-- Match `idx < N` guard against `.var (.param nOff .w32)`. -/
@@ -106,34 +122,34 @@ private def matchLtGuard (g idxTerm : SymTerm) : Option (AffineGuardKind × Nat)
 
 /-- Match `add64(param outOff .w64, mulWide(idxTerm, elemBytes))`. -/
 private def matchAffineAddr (addr : SymTerm) (B elemBytes : Nat) :
-    Option (Nat × Basic × Basic × Basic × SymTerm) :=
+    Option (Nat × AffineIdxKind × Basic × Basic × SymTerm) :=
   match addr with
   | .app2 (.ibin .add ⟨bAdd, .w64⟩) (.var (.param outOff .w64))
       (.app2 (.mulWide ⟨bMul, .w32⟩) idxTerm (.const cEb)) =>
     if cEb == (elemBytes : Int) then
-      match matchMadIdx idxTerm B with
-      | some bIdx => some (outOff, bIdx, bMul, bAdd, idxTerm)
+      match matchLinearIdx idxTerm B with
+      | some idxKind => some (outOff, idxKind, bMul, bAdd, idxTerm)
       | none => none
     else none
   | .app2 (.ibin .add ⟨bAdd, .w64⟩)
       (.app2 (.mulWide ⟨bMul, .w32⟩) idxTerm (.const cEb)) (.var (.param outOff .w64)) =>
     if cEb == (elemBytes : Int) then
-      match matchMadIdx idxTerm B with
-      | some bIdx => some (outOff, bIdx, bMul, bAdd, idxTerm)
+      match matchLinearIdx idxTerm B with
+      | some idxKind => some (outOff, idxKind, bMul, bAdd, idxTerm)
       | none => none
     else none
   | _ => none
 
 /-- Structurally recognize a generic `affine1D` or `scalar0` frame/footprint proof plan
-    directly from `fpExecStmt` + `OfficialSpecInfo` (zero kernel-name hardcoding). -/
+    directly from `fpExecStmtT` + `OfficialSpecInfo` (zero kernel-name hardcoding). -/
 def detectGenericFrame (stmt : Stmt) (sp : OfficialSpecInfo) : Option GenericFramePlan := do
-  let out ← fpExecStmt (stmtAsyncDsts stmt) [] [] [] stmt
+  let out ← fpExecStmtT (stmtAsyncDsts stmt) [] [] .empty [] stmt
   if !out.loops.isEmpty then none
   match out.ops with
   | [.memStore _ [g] addr w 1] =>
     if sp.blockShape.y != 1 || sp.blockShape.z != 1 || sp.blockShape.x == 0 then none
     let B := sp.blockShape.x
-    let (outOff, bIdx, bMul, bAdd, idxTerm) ← matchAffineAddr addr B w.bytes
+    let (outOff, idxKind, bMul, bAdd, idxTerm) ← matchAffineAddr addr B w.bytes
     let (gKind, nOff) ← matchLtGuard g idxTerm
     let outVar ← sp.outVarName
     let nVar ← sp.sizeVarName
@@ -144,7 +160,7 @@ def detectGenericFrame (stmt : Stmt) (sp : OfficialSpecInfo) : Option GenericFra
     let (nPIdx, nSubOff, nTotOff, nSrcTy) ← lookupBindingParam sp nVar
     if outTotOff != outOff || nTotOff != nOff then none
     let outElemTy ← stripPointerSrcType outPtrTy
-    some (.affine1D B bIdx gKind bMul bAdd w outVar outPIdx outSubOff outOff outPtrTy outElemTy
+    some (.affine1D B idxKind gKind bMul bAdd w outVar outPIdx outSubOff outOff outPtrTy outElemTy
       nVar nPIdx nSubOff nOff nSrcTy sf sp.inputCount szIdx gdIdx)
   | [.memStore _ [] (.var (.param outOff .w64)) w 1] =>
     if sp.blockShape != ⟨1, 1, 1⟩ then none
@@ -167,13 +183,19 @@ private def buildInputsRcasesPattern (total szIdx gdIdx : Nat) : String :=
     proof for ANY brand-new external or official kernel matching `GenericFramePlan`. -/
 def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : List String :=
   match plan with
-  | .affine1D B bIdx gKind bMul bAdd w outVar outPIdx outSubOff outOff outPtrTy outElemTy
+  | .affine1D B idxKind gKind bMul bAdd w outVar outPIdx outSubOff outOff outPtrTy outElemTy
       nVar nPIdx nSubOff nOff nSrcTy sizeField inputCount szIdx gdIdx =>
     let wStr := emitWidth w
     let eb := w.bytes
-    let bIdxStr := emitBasic bIdx
     let bMulStr := emitBasic bMul
     let bAddStr := emitBasic bAdd
+    let (tidxTermDef, tidxEvalProof) := match idxKind with
+      | .madLo bIdx =>
+        (s!"  SymTerm.app3 (.madLo ⟨{emitBasic bIdx}, .w32⟩) (.var (.sreg .ctaidX)) (.const {B}) (.var (.sreg .tidX))",
+         s!"                      TensorLean.Spec.ConcreteHelpers.eval_madLo32_linear (B := {B}) (cx := cx) (tx := tx) hEnvCx hEnvTx (by omega) (by decide) (by omega) (by omega)")
+      | .shlOr k =>
+        (s!"  SymTerm.app2 (.ibin .or ⟨.b, .w32⟩) (.app2 (.shl ⟨.b, .w32⟩) (.var (.sreg .ctaidX)) (.const {k})) (.var (.sreg .tidX))",
+         s!"                      TensorLean.Spec.ConcreteHelpers.eval_shl_or32_linear (k := {k}) (cx := cx) (tx := tx) hEnvCx hEnvTx (by decide) (by exact htx_lt) (by omega)")
     let (pcExpr, guardLemma, guardArgNote) := match gKind with
       | .pnotGe bCmp =>
         (s!"SymTerm.app1 .pnot (SymTerm.app2 (.setp .ge ⟨{emitBasic bCmp}, .w32⟩) tidxTerm (.var (.param {nOff} .w32)))",
@@ -192,7 +214,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
     [ s!"/-! ## Generic Auto-Synthesized 1D Affine `SGridStep*` Frame & Footprint Bridge (`{sp.specShortName}`) -/",
       "",
       "private def tidxTerm : SymTerm :=",
-      s!"  SymTerm.app3 (.madLo ⟨{bIdxStr}, .w32⟩) (.var (.sreg .ctaidX)) (.const {B}) (.var (.sreg .tidX))",
+      tidxTermDef,
       "",
       "private def expectedPc : SymTerm :=",
       s!"  {pcExpr}",
@@ -202,7 +224,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       s!"    (.var (.param {outOff} .w64))",
       s!"    (.app2 (.mulWide ⟨{bMulStr}, .w32⟩) tidxTerm (.const {eb}))",
       "",
-      "private def checkFpSpec : Option FpExecOut → Bool",
+      "private def checkFpSpec : Option FpExecOutT → Bool",
       "  | some out =>",
       "    out.loops.isEmpty &&",
       "    match out.ops with",
@@ -212,7 +234,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       "",
       "set_option maxHeartbeats 8000000 in",
       "private theorem checkFpSpec_eq :",
-      "    checkFpSpec (fpExecStmt (stmtAsyncDsts body) [] [] [] body) = true := by rfl",
+      "    checkFpSpec (fpExecStmtT (stmtAsyncDsts body) [] [] .empty [] body) = true := by rfl",
       "",
       "section GenericSpecProof",
       "variable {𝕜 : Type} [Field 𝕜] [LinearOrder 𝕜] [IsStrictOrderedRing 𝕜]",
@@ -302,7 +324,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       "  dsimp only [memSpec, MemSpec.of] at hSp'",
       "  obtain ⟨_, hcluster, _, _, ⟨sz₀, s₀, i₀, hpre₀⟩, hall⟩ := hSp'",
       "  have F₀ := extract_concrete_pre hL hpre₀",
-      "  cases hfp : fpExecStmt (stmtAsyncDsts body) [] [] [] body with",
+      "  cases hfp : fpExecStmtT (stmtAsyncDsts body) [] [] .empty [] body with",
       "  | none =>",
       "    have hchk := checkFpSpec_eq; rw [hfp] at hchk; simp [checkFpSpec] at hchk",
       "  | some out =>",
@@ -335,8 +357,8 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       "                  have hg0 : g0 = expectedPc := (symTermEq_iff g0 expectedPc).mp hops_chk.1",
       "                  have haddr0 : addr0 = expectedAddr := (symTermEq_iff addr0 expectedAddr).mp hops_chk.2",
       "                  subst hg0; subst haddr0",
-      "                  have hmain := sgrid_footprint_of_fpExec_noPairStraddle",
-      "                    (body := body) (hints := []) (out := out)",
+      "                  have hmain := sgrid_footprint_of_fpExecT_noPairStraddle",
+      "                    (body := body) (hints := []) (assumes := []) (out := out)",
       "                    (L := L) (regs := regs) (M₀ := M₀)",
       "                    (AW := OutputCellOf L M₀) (AR := fun _ _ => True)",
       "                    hfp ?_ hm8 ?_ hsteps",
@@ -401,7 +423,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       "                            refine ⟨by simp [Val.bits?, Width.bits, Int.emod_eq_of_lt hout0 houtlt], by simp [Val.Fits, Width.bits]; exact ⟨hout0, houtlt⟩⟩",
       "                          · simp [hOut_off] at hz",
       "                    }",
-      "                    refine ⟨env, hEnvOk, ?_, fun vc hvc => by rw [hloops_nil] at hvc; cases hvc⟩",
+      "                    refine ⟨env, hEnvOk, (fun _ hp => by cases hp), ?_, (fun vc hvc => by rw [hloops_nil] at hvc; cases hvc)⟩",
       "                    intro op hop; rw [hops, List.mem_singleton] at hop; subst hop; intro hpc",
       "                    have hpc0 : expectedPc.eval env ≠ some 0 := hpc expectedPc List.mem_cons_self",
       "                    have hEnvCx : env (.sreg .ctaidX) = some (cx : ℤ) := rfl",
@@ -410,7 +432,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       s!"                    have hEnvN : env (.param {nOff} .w32) = some (sz₀.{sizeField} : ℤ) := by",
       s!"                      change some (paramInt L {nOff} .w32) = some (sz₀.{sizeField} : ℤ); rw [F₀.hN_eq]",
       s!"                    have htidx_ev : tidxTerm.eval env = some ((cx * {B} + tx : ℕ) : ℤ) :=",
-      s!"                      TensorLean.Spec.ConcreteHelpers.eval_madLo32_linear (B := {B}) (cx := cx) (tx := tx) hEnvCx hEnvTx (by omega) (by decide) (by omega) (by omega)",
+      tidxEvalProof,
       "                    have hg_ev : expectedPc.eval env = some (if cx * " ++ s!"{B} + tx < sz₀.{sizeField} then 1 else 0) :=",
       s!"                      {guardLemma} htidx_ev hEnvN hidx_lt31 F₀.hN_lt",
       s!"                    have hlt_N : cx * {B} + tx < sz₀.{sizeField} := by",
@@ -518,7 +540,7 @@ def emitGenericSgridFrame (sp : OfficialSpecInfo) (plan : GenericFramePlan) : Li
       s!"    (params[{outPIdx}]'(by decide)) {outSubOff} ({outPtrTy}) .w64 rfl (List.getElem_mem _) rfl (fun _ h => nomatch h)",
       s!"  have hoffOut : (params[{outPIdx}]'(by decide)).offset + {outSubOff} = {outOff} := rfl",
       "  rw [hoffOut] at hpOut",
-      "  cases hfp : fpExecStmt (stmtAsyncDsts body) [] [] [] body with",
+      "  cases hfp : fpExecStmtT (stmtAsyncDsts body) [] [] .empty [] body with",
       "  | none =>",
       "    have hchk := checkFpSpec_eq; rw [hfp] at hchk; simp [checkFpSpec] at hchk",
       "  | some out =>",

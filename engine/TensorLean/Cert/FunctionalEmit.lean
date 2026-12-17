@@ -3,6 +3,9 @@ import TensorLean.Loop.BinarySearch
 import TensorLean.Cert.TermEmit
 import TensorLean.Cert.SpecBindEmit
 import TensorLean.Cert.RewriteCertEmit
+import TensorLean.Cert.TensorCoreCertEmit
+import TensorLean.Cert.NumericsDagReplayEmit
+import Reconstruct.FinalValue
 
 /-!
 # Automatic `Functional.lean` Certificate Synthesizer (`TensorLean.Cert.FunctionalEmit`)
@@ -40,11 +43,72 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
 
   let mut imports : List String := [
     "import Reconstruct.DlfDrf.CertCore",
+    "import Reconstruct.FinalValue",
     "import Mathlib.Data.Finset.Card"
   ]
   let mut body : List String := []
   let mut masterConjuncts : List String := []
   let mut masterProofs : List String := []
+
+  -- Real PTX-extracted global write sites & `Lowered.*` `memSpec` binding
+  let ptxWriteSites := (collectPtxGlobalWriteSites r.stmt).take 64
+  let writeSitesLit := "[" ++ String.intercalate ", " (ptxWriteSites.map toString) ++ "]"
+  let mut hasOfficialSpecBind : Bool := false
+  match r.specInfo with
+  | some sp =>
+    if sp.externalSpecPath.isNone && sp.loweredModule.startsWith "Lowered." then
+      imports := imports ++ [s!"import {sp.loweredModule}"]
+      hasOfficialSpecBind := true
+      body := body ++ [
+        s!"/-- The kernel's thread-block size matches official `{sp.specShortName}`. -/",
+        s!"theorem spec_ntid_matches : ({sp.entryNamespace}.memSpec (𝕜 := ℝ)).block.size = {ntid} := rfl",
+        ""
+      ]
+  | none => pure ()
+
+  body := body ++ [
+    s!"/-- Actual PTX global/TMA store sites extracted from `{r.kernelName}`. -/",
+    s!"def ptxWriteSites : List Nat := {writeSitesLit}",
+    ""
+  ]
+  if !ptxWriteSites.isEmpty then
+    body := body ++ [
+      "/-- Extracted PTX global/TMA store site list is non-empty. -/",
+      "theorem ptx_writes_nonempty : (!ptxWriteSites.isEmpty) = true := by decide",
+      ""
+    ]
+    masterConjuncts := masterConjuncts ++ ["(!ptxWriteSites.isEmpty) = true"]
+    masterProofs := masterProofs ++ ["ptx_writes_nonempty"]
+
+  -- Reconstruct.FinalValue CTA-environment invariance for clean extracted global write values
+  let rawGlobalVals : List (Nat × SymTerm) := Id.run do
+    let mut seen : Std.HashSet Nat := {}
+    let mut acc : Array (Nat × SymTerm) := #[]
+    for ev in r.hbGraph.events do
+      match ev.kind with
+      | .memWrite .global _ _ val _ _ =>
+        if !seen.contains ev.site && acc.size < 8 &&
+           symTermTreeSizeCapped 160 val ≤ 160 &&
+           !(PtxSem.Symbolic.Reconstruct.FinalValue.hasCallTerm val) then
+          seen := seen.insert ev.site
+          acc := acc.push (ev.site, val)
+      | _ => pure ()
+    pure acc.toList
+  for ((wSite, wVal), wIdx) in rawGlobalVals.zipIdx do
+    body := body ++ [
+      s!"/-- Extracted PTX global write expression at site {wSite}. -/",
+      s!"private def writeVal_{wIdx} : SymTerm := {emitSymTerm wVal}",
+      s!"/-- `Reconstruct.FinalValue` CTA-environment invariance for global write at site {wSite}. -/",
+      s!"theorem writeVal_{wIdx}_cta_invariant \{base env : Var → Option (Val ℝ)} \{M₀ : Mem ℝ}",
+      s!"    (h : PtxSem.Symbolic.Reconstruct.FinalValue.EnvCtaAgree base env) :",
+      s!"    writeVal_{wIdx}.evalVal env M₀ = writeVal_{wIdx}.evalVal base M₀ :=",
+      "  h.evalVal_eq (by decide)",
+      ""
+    ]
+    masterConjuncts := masterConjuncts ++ [
+      s!"(∀ (base env : Var → Option (Val ℝ)) (M₀ : Mem ℝ), PtxSem.Symbolic.Reconstruct.FinalValue.EnvCtaAgree base env → writeVal_{wIdx}.evalVal env M₀ = writeVal_{wIdx}.evalVal base M₀)"
+    ]
+    masterProofs := masterProofs ++ [s!"fun _ _ _ h => writeVal_{wIdx}_cta_invariant h"]
 
   -- Case 1: Binary search loop functional correctness (e.g., FA4 CuBlocksToBatchKernel)
   if !binSearches.isEmpty then
@@ -195,14 +259,15 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
       "import Reconstruct.StmtElab",
       "import TensorLean.Spec.TransposeVal"
     ]
-  -- Generic automatic RewriteCert path (`Reconstruct.CertTactic`) when a closed-form write joined with `f_math`
-  -- (and not overridden by FA4 binary search or transpose full MemSpec proof)
-  if fa4SpecOpt.isNone && transposeSpecOpt.isNone then
-    let joinedCert? := r.rewritePlans.findSome? fun (outFld, isReal, plan) =>
-      if plan.joined then emitRewriteCertModule s!"{nsPrefix}.Functional.Write_{outFld}" outFld isReal plan
-      else none
-    if let some certSrc := joinedCert? then
-      return certSrc
+  -- Generic automatic RewriteCert path (`Reconstruct.CertTactic`) emitting ALL joined write certificates!
+  -- Prioritized over legacy overrides whenever generic RewriteCert joins every global write cleanly.
+  if let some certSrc := emitMultiWriteCertModule nsPrefix r.kernelName r.rewritePlans r.specMeta r.sourceAsserts ntid then
+    return certSrc
+
+  -- Generic Tensor-Core MMA tiled-loop induction + Online-Softmax cocycle certificate path
+  -- (`wgmma` / `tcgen05` / coupled online-softmax attention mainloops).
+  if let some tcSrc := emitTensorCoreFunctionalCertificate r nsPrefix then
+    return tcSrc
 
   let header := imports.eraseDups ++ [
     "",
@@ -213,7 +278,7 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
     "set_option maxHeartbeats 16000000",
     "set_option maxRecDepth 65536",
     "",
-    "open PtxSem.Semantics PtxSem.Symbolic.Reconstruct.DlfDrf",
+    "open PtxSem.Semantics PtxSem.Symbolic PtxSem.Symbolic.Reconstruct.DlfDrf",
     "",
     s!"namespace {nsPrefix}.Functional",
     ""
@@ -226,8 +291,8 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
       [ s!"def ptx : String := {reprStr ptxSrc}",
         s!"def body : Stmt := stmt_of% ptx {reprStr r.kernelName}",
         "",
-        "/-- End-to-end TOTAL correctness of FA4 `CuBlocksToBatchKernel` directly bound to official `MemSpec`",
-        "(operational multi-CTA `SGridStep*` termination + literal `memSpec.post`). -/",
+        "/-- Reachability and postcondition for FA4 `CuBlocksToBatchKernel` directly bound to official `MemSpec`",
+        "(a finished multi-CTA `SGridStep*` run exists, all finished runs satisfy `memSpec.post`). -/",
         "theorem functional_holds :",
         s!"    TensorLean.Spec.Fa4BatchIndex.TotalCorrectOfMemSpec (𝕜 := ℝ) ({ens}.memSpec (𝕜 := ℝ)) body :=",
         "  TensorLean.Spec.Fa4BatchIndex.totalCorrectOfMemSpec_of_checked",
@@ -259,7 +324,14 @@ def emitFunctionalCertificate (r : PipelineReport) (traces : List GroupTrace) (n
           "",
           "#print axioms functional_holds" ]
       | none =>
-        if hasRealMaster then [
+        if hasRealMaster && (hasOfficialSpecBind || !rawGlobalVals.isEmpty) then [
+          "/-- PTX-bound partial functional certificate (`Reconstruct.FinalValue` + `memSpec` + write/loop invariants;",
+          "    honestly weaker than full `SGridStep* MemSpec.post` / `AllFinalValuesUnder`). -/",
+          "theorem ptx_bound_functional_holds :",
+          s!"    {masterTy} :=", s!"  {masterBody}",
+          "",
+          "#print axioms ptx_bound_functional_holds"
+        ] else if hasRealMaster then [
           "/-- Auxiliary functional properties established for this kernel (not full post-memory value equivalence). -/",
           "theorem auxiliary_functional_holds :",
           s!"    {masterTy} :=", s!"  {masterBody}",

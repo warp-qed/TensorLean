@@ -22,7 +22,7 @@ This repository is a fork of [TensorLean/TensorLean](https://github.com/TensorLe
 - [`specs/`](specs) — *(Upstream)* Tensor-level kernel specifications (`DeepGEMM`, `FA2`, `FA3`, `FA4`).
 - [`proofs/`](https://github.com/TensorLean/TensorLean.proof) — *(Upstream submodule)* Compiled PTX kernels, `Lowered.*` specs, and exported Lean 4 proofs.
 - [`engine/`](engine) — *(Fork addition)* Lean 4 automated analysis, bug detection, and zero-`sorryAx` Lean 4 certificate synthesis engine (`DRF`, `DLF`, `Concrete` footprint + generic `SGridStep*` frame synthesizer, `Functional`, `Tolerance`, `SpecBinding`, `BugDisproof`).
-- [`python/tensorlean/`](python/tensorlean) — *(Fork addition)* CLI driver, `-DwarningAsError=true` + `#print axioms` verification harness (including dynamic compilation of arbitrary external `--spec-file` specs), and multi-kernel benchmark suite.
+- [`python/tensorlean/`](python/tensorlean) — *(Fork addition)* CLI driver, `-DwarningAsError=true` and Lean declaration dependency audit (including dynamic compilation of arbitrary external `--spec-file` specs), and multi-kernel benchmark suite.
 - [`examples/external_specs/`](examples/external_specs) — *(Fork addition)* Self-contained external PTX + Lean 4 `Spec.lean` examples (`vec_add`, `scale_bias`, `scalar_axpy`).
 
 ### Quick Start (Automated Engine)
@@ -36,33 +36,59 @@ PYTHONPATH=python python3 -m tensorlean verify \
   proofs/DeepGEMM/transpose_fp32/sm100_ef090e4942/kernel.ptx \
   --out output/transpose_fp32 --check
 
-# 3. Verify any external brand-new PTX + Spec.lean end-to-end
+# 3. Check the external vector-add example
 PYTHONPATH=python python3 -m tensorlean verify \
   examples/external_specs/vec_add.ptx \
   --spec-file examples/external_specs/vec_add_spec.lean \
   --out output/vec_add --check
 ```
 
-### End-to-End Value & Termination Proofs (`TOTAL END-TO-END`)
+### What the automated engine checks
 
-Generate and kernel-check (`-DwarningAsError=true`, standard axioms `[propext, Classical.choice, Quot.sound]` only) the total end-to-end proofs:
+`--check` compiles the generated certificates. For each local theorem and axiom
+the Lean audit checks transitive dependencies against `propext`,
+`Classical.choice` and `Quot.sound`. It also inspects declarations without
+`#print axioms`. Only run trusted Lean sources, since elaboration executes code.
+
+Use `--require-post` when an automation job needs a supported functional
+postcondition. It implies `--check` and checks the elaborated conclusion of
+`Functional.functional_holds`. It accepts the batch-index and transpose
+`TotalCorrectOfMemSpec` contracts and the generated direct `MemSpec.post`
+theorems over finished structured grid executions. Inspect the hypotheses of
+each theorem. This option applies to generated packages. The tier printed by
+the CLI summarizes the generated files.
 
 ```bash
-# FlashAttention-4 CuBlocksToBatchKernel (SM90 & SM100)
+# A finished execution exists and all finished executions satisfy the postcondition.
 PYTHONPATH=python python3 -m tensorlean verify \
   proofs/FA4/CuSeqlensToBlocksKernel/sm90_74e49652dd/kernel.ptx \
-  --out output/fa4_batch_index_sm90 --check
+  --out output/fa4_batch_index_sm90 --require-post
 
-# DeepGEMM transpose_fp32 (SM100, cross-thread shared memory + bar.sync 0)
+# The SM90 forward package has local certificates. --require-post fails here.
 PYTHONPATH=python python3 -m tensorlean verify \
-  proofs/DeepGEMM/transpose_fp32/sm100_ef090e4942/kernel.ptx \
-  --out output/deepgemm_transpose_sm100 --check
+  proofs/FA4/FlashAttentionForwardSm90/sm90_19ccf74341/kernel.ptx \
+  --out output/fa4_forward_sm90 --require-online-row
 ```
 
-- **FA4 `CuBlocksToBatchKernel` (`sm90_74e49652dd`, `sm100_c7f79fcb39`)**: `Functional.functional_holds` instantiates `Fa4BatchIndex.TotalCorrectOfMemSpec` directly against the official lowered `MemSpec` (register-allocation-, scheduling-, dead-code-, and commutativity-invariant symbolic binary-search checker, operational `SGridStep*` termination, and literal `memSpec.post`). Scope boundary: FA4 has 17 instances total; this covers the 2 integer batch-index helper kernels, not the 15 main forward/backward attention kernels.
-- **DeepGEMM `transpose_fp32` (`sm100_ef090e4942`)**: `Functional.functional_holds` instantiates `TransposeVal.TotalCorrectOfMemSpec` directly against the official lowered `MemSpec` (register-allocation-invariant symbolic checker, arbitrary-interleaving `SGridStep*` + `bar.sync 0` value flow across 512 threads, operational multi-CTA termination, and literal `memSpec.post`).
-- **External FP32 `--spec-file` kernels (`vec_add`, `scale_bias`, `scalar_axpy`)**: emit both `Functional.functional_holds` (literal `memSpec.post`) and `Functional.functional_terminates` (operational `SGridStep*` termination).
-- **Honest verification tiers**: `verify_proof_package` rejects empty/incomplete directories and vacuous placeholders (`functional_holds : True := trivial`, `spec_f_math_sound ... := rfl`), and explicitly classifies every verified package as `TOTAL END-TO-END`, `PARTIAL END-TO-END`, or `SAFETY / FOOTPRINT ONLY`.
+- **REACHABILITY + POST** covers both batch-index instances (`sm90_74e49652dd`, `sm100_c7f79fcb39`) and the three external FP32 examples. It leaves termination of every fair execution open.
+- **Rewrite and numerics** report joined symbolic expressions and numeric sites separately. The two analyses can count different writes. The SM100 DeepGEMM transpose example currently uses the general rewrite path.
+- **ASYNC TENSOR-CORE** reports local properties. A GEMM replay describes a synthesized reduction under its own input ranges. The certificate records whether its tolerance was parsed or derived. In particular, this does not bound the final attention output or LSE.
+
+### SM90 forward proof generation
+
+Use `--require-online-row` with `verify` or `check-proof` to require a generated exact-real row proof. It implies `--check` and inspects the Lean theorem type for an unconditional `Solved Concrete.body inferredLoops`. Use `--require-post` separately for the grid postcondition.
+
+The forward command above generates three checks in `Goal.lean`. A standalone PTX entry with no matching specification can still generate the first two. The generator uses reusable Lean rules and the parsed PTX. It does not import the official per-kernel proof files.
+
+| Generated theorem | What Lean checks |
+| --- | --- |
+| `loop_extraction` | [OnlineExtract.lean](engine/TensorLean/Loop/OnlineExtract.lean) recomputes the witness on `Concrete.body`. It checks each initial QK column against the mask bit and predicate polarity, then tracks the guarded loop, the delayed BF16 P×V fragments and the final accumulation. |
+| `online_projection_correct` | [OnlineRow.lean](engine/TensorLean/Loop/OnlineRow.lean) instantiates an induction proof for every inferred row. The first and later denominator sums may visit the columns in different orders. Each order must be a permutation, and the packed P×V order must match the fragment layout. |
+| `sm90_output_dataflow` | [AttentionOutput.lean](engine/TensorLean/Check/AttentionOutput.lean) checks the two LSE writes and the normalized BF16 fragments against the inferred rows. It uses the lowered offsets for `mLSE`, `mO` and `softmax_scale_log2`. |
+
+On `sm90_19ccf74341` the witness records eight initial QK sites, eight loop QK sites, eight loop P×V sites and eight drain P×V sites. The two rows each use 32 accumulator registers. See [the mutation tests](tests/test_framework.py) for a renamed entry and independent changes to the first and later summation orders.
+
+The induction uses exact real arithmetic. Its inputs are a masked score row, one column of V, finite shifts and a tile count covering the row. The invariant tracks the denominator and the sum of the scaled accumulator and pending contribution. After the last contribution, the projected outputs equal log-sum-exp and softmax-weighted V, including the fully masked case. The connection from grid execution to these inputs, the mask shift and tile bounds, shared-memory to TMA value transfer and floating-point error remain open. A different instruction schedule may require additional extraction rules.
 
 ### Upstream Build Commands
 

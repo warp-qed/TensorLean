@@ -29,7 +29,7 @@ def emitDlfCertificate (r : PipelineReport) (nsPrefix : String) : String := Id.r
     if let some official := emitGenericOfficialDlfCertificate r.kernelName nsPrefix synth r.specInfo then
       return official
   if let some ap := r.asyncPipe then
-    if let some pipeCert := emitPipeDlfCertificate r.kernelName nsPrefix ap then
+    if let some pipeCert := emitPipeDlfCertificate r.kernelName nsPrefix ap r.specInfo then
       return pipeCert
   let ntid := r.blockShape.size
   let syncStamps := r.hbGraph.stamps

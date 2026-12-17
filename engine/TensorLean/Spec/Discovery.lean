@@ -25,6 +25,50 @@ namespace TensorLean.Spec
 
 open PtxSem.Semantics
 
+/-- Parsed tensor layout item from `Layout.inputs` or `Layout.outputs` in a `KernelSpec`. -/
+structure SpecLayoutItem where
+  isOutput     : Bool
+  isState      : Bool := false
+  fieldName    : String       -- e.g. "input.dpsum", "input.mLSE", "output.mDSink", "state"
+  varName      : String       -- e.g. "mDpsum", "mLSE", "mDSink", "mdQaccum"
+  indexVars    : List String  -- e.g. ["h", "r"], ["b", "h", "i"]
+  layoutExpr   : String       -- raw or branch-selected layout expression string
+  toleranceStr : Option String := none
+  deriving Repr
+
+/-- Parsed size-to-variable binding from `Layout.inputs` (e.g. `R ↦ mDpsum.shape[0]`). -/
+structure SpecSizeBinding where
+  sizeName : String
+  varExpr  : String
+  deriving Repr
+
+/-- Parsed rational value range `lo ≤ input.<field> ≤ hi` from `KernelSpec.Pre`. -/
+structure SpecPreRange where
+  fieldName : String
+  loNum     : Int
+  loDen     : Nat := 1
+  hiNum     : Int
+  hiDen     : Nat := 1
+  deriving Repr, BEq
+
+/-- Parsed integer size bound `lo ≤ sz.<name> ≤ hi` from `KernelSpec.Pre`. -/
+structure SpecSizeBound where
+  sizeName : String
+  lo       : Int
+  hi       : Int
+  deriving Repr, BEq
+
+/-- Parsed output floating-point tolerance from `Layout.outputs`. -/
+structure SpecOutputTol where
+  outField       : String
+  isScaled       : Bool := false
+  isIntermediate : Bool := false
+  rtolNum        : Int
+  rtolDen        : Nat := 1
+  atolNum        : Int
+  atolDen        : Nat := 1
+  deriving Repr, BEq
+
 /-- Parsed metadata for a single official or external `Lowered.*` / `UserSpec` specification entry. -/
 structure OfficialSpecInfo where
   loweredModule      : String
@@ -43,6 +87,16 @@ structure OfficialSpecInfo where
   paramsTable        : List (String × Nat × Nat) := []
   /-- Parsed `(srcVar, paramName, subOffset, srcTypeExpr)` entries from `def binding : Binding`. -/
   bindingTable       : List (String × String × Nat × String) := []
+  /-- Parsed `(srcVar, paramName, subOffset, srcTypeExpr)` `.tensorMap ... .base` entries from `def binding : Binding`. -/
+  tensorMapBindings  : List (String × String × Nat × String) := []
+  /-- Parsed `(srcVar, intVal)` compile-time constant entries from `def binding : Binding`. -/
+  compileTimeTable   : List (String × Int) := []
+  /-- Parsed `(srcVar, dtypeStr)` compile-time string entries (e.g. `"mDSink.dtype" ↦ "bf16"`). -/
+  dtypeTable         : List (String × String) := []
+  /-- All size field names parsed from `structure Sizes where ...`. -/
+  sizeFields         : List String := []
+  /-- All `(fieldName, fieldType)` pairs parsed from `structure Sizes where ...`. -/
+  sizeFieldTypes     : List (String × String) := []
   /-- First output variable name parsed from `outputs := [ ... var := <v> ... ]`. -/
   outVarName         : Option String := none
   /-- First size field name parsed from `structure Sizes where <f> : ℕ`. -/
@@ -59,6 +113,22 @@ structure OfficialSpecInfo where
   outFieldName       : Option String := none
   /-- Parsed `(inputIdx, fieldName, varName, hasLayout)` for each `input.<f>` item in `Layout.inputs`. -/
   inputVarItems      : List (Nat × String × String × Bool) := []
+  /-- All parsed input/output/state tensor layout items from `Layout`. -/
+  layoutItems        : List SpecLayoutItem := []
+  /-- All parsed size bindings from `Layout.inputs`. -/
+  sizeBindings       : List SpecSizeBinding := []
+  /-- All parsed input value ranges from `Pre` (using `Spec.Numerics.sigmaRange = 6`). -/
+  preRanges          : List SpecPreRange := []
+  /-- All parsed integer size bounds from `Pre`. -/
+  preSizeBounds      : List SpecSizeBound := []
+  /-- All parsed output tolerances from `Layout.outputs`. -/
+  outputTolerances   : List SpecOutputTol := []
+  /-- Compile-time size equalities derived from `Layout.inputs` `{ holds := ... }` clauses
+      (e.g. `("sz.Dv", 128)` when `check_hdim_v_oob = 0` and `head_dim_v_padded = 128`). -/
+  sizeConstEqs       : List (String × Int) := []
+  /-- Divisibility & upper-bound facts derived from `Layout.inputs` `{ holds := ... }` clauses
+      (e.g. `("sz.Dv", 8, 128)` from `shape_O[1] % 8 = 0 ∧ shape_O[1] ≤ kHeadDim`). -/
+  sizeDivBounds      : List (String × Int × Int) := []
   /-- Raw Lean source text of the `specs/<specModule>.lean` (or external spec) file for `SpecExpr`. -/
   specSource         : Option String := none
   deriving Repr
@@ -144,6 +214,129 @@ private def parseParamsTable (body : String) : List (String × Nat × Nat) :=
       | _ => none
   | _ => []
 
+/-- Parse `("srcVar", .param "pName" subOff (<srcType>))` entries from `def binding : Binding`. -/
+private def parseBindingTable (body : String) : List (String × String × Nat × String) :=
+  match body.splitOn "def binding : Binding :=" with
+  | _ :: rest :: _ =>
+    let blk := (rest.splitOn "\ndef ").headD rest
+    let lines := blk.splitOn "\n"
+    lines.filterMap fun line =>
+      if !strContains line ".param \"" then none
+      else
+        match line.splitOn "(\"" with
+        | _ :: afterVar :: _ =>
+          match afterVar.splitOn "\", .param \"" with
+          | [srcVar, afterParam] =>
+            match afterParam.splitOn "\" " with
+            | pName :: afterPNameParts =>
+              let afterPName := String.intercalate "\" " afterPNameParts
+              let toks := (afterPName.trimAscii.toString).splitOn " "
+              match toks with
+              | sOff :: tyRest =>
+                match sOff.toNat? with
+                | some subOff =>
+                  let rawTy := (String.intercalate " " tyRest).trimAscii.toString
+                  let cleanTy :=
+                    if rawTy.endsWith ")," then (rawTy.dropEnd 2).toString.trimAscii.toString
+                    else if rawTy.endsWith ")]" then (rawTy.dropEnd 2).toString.trimAscii.toString
+                    else if rawTy.endsWith ")" then (rawTy.dropEnd 1).toString.trimAscii.toString
+                    else rawTy
+                  some (srcVar, pName, subOff, cleanTy)
+                | none => none
+              | _ => none
+            | _ => none
+          | _ => none
+        | _ => none
+  | _ => []
+
+/-- Parse `("srcVar", .tensorMap "pName" subOff .base (<srcType>))` entries from `def binding : Binding`. -/
+private def parseTensorMapBindings (body : String) : List (String × String × Nat × String) :=
+  match body.splitOn "def binding : Binding :=" with
+  | _ :: rest :: _ =>
+    let blk := (rest.splitOn "\ndef ").headD rest
+    blk.splitOn "\n" |>.filterMap fun line =>
+      if !strContains line ".tensorMap \"" || !strContains line " .base (" then none
+      else
+        match line.splitOn "(\"" with
+        | _ :: afterVar :: _ =>
+          match afterVar.splitOn "\", .tensorMap \"" with
+          | [srcVar, afterParam] =>
+            match afterParam.splitOn "\" " with
+            | pName :: afterPNameParts =>
+              let afterPName := String.intercalate "\" " afterPNameParts
+              match afterPName.splitOn " .base " with
+              | [sOffStr, tyRaw] =>
+                match sOffStr.trimAscii.toString.toNat? with
+                | some subOff =>
+                  let rawTy := tyRaw.trimAscii.toString
+                  let cleanTy :=
+                    if rawTy.endsWith ")," then (rawTy.dropEnd 2).toString.trimAscii.toString
+                    else if rawTy.endsWith ")]" then (rawTy.dropEnd 2).toString.trimAscii.toString
+                    else if rawTy.endsWith ")" then (rawTy.dropEnd 1).toString.trimAscii.toString
+                    else rawTy
+                  some (srcVar, pName, subOff, cleanTy)
+                | none => none
+              | _ => none
+            | _ => none
+          | _ => none
+        | _ => none
+  | _ => []
+
+/-- Parse `("srcVar", .compileTime <val>)` entries from `def binding : Binding`. -/
+private def parseCompileTimeTable (body : String) : List (String × Int) :=
+  match body.splitOn "def binding : Binding :=" with
+  | _ :: rest :: _ =>
+    let blk := (rest.splitOn "\ndef ").headD rest
+    blk.splitOn "\n" |>.filterMap fun line =>
+      if !strContains line ".compileTime " || strContains line ".compileTimeString" then none
+      else
+        match line.splitOn "(\"" with
+        | _ :: afterVar :: _ =>
+          match afterVar.splitOn "\", .compileTime " with
+          | [srcVar, afterVal] =>
+            let clean := (((afterVal.splitOn ")").headD afterVal).trimAscii.toString)
+            let clean := if clean.startsWith "(" then (clean.drop 1).toString.trimAscii.toString else clean
+            clean.toInt?.map (srcVar, ·)
+          | _ => none
+        | _ => none
+  | _ => []
+
+/-- Parse `("srcVar", .compileTimeString "<val>")` entries from `def binding : Binding`. -/
+private def parseDtypeTable (body : String) : List (String × String) :=
+  match body.splitOn "def binding : Binding :=" with
+  | _ :: rest :: _ =>
+    let blk := (rest.splitOn "\ndef ").headD rest
+    blk.splitOn "\n" |>.filterMap fun line =>
+      if !strContains line ".compileTimeString \"" then none
+      else
+        match line.splitOn "(\"" with
+        | _ :: afterVar :: _ =>
+          match afterVar.splitOn "\", .compileTimeString \"" with
+          | [srcVar, afterVal] =>
+            let v := (afterVal.splitOn "\"").headD ""
+            if v.isEmpty then none else some (srcVar, v)
+          | _ => none
+        | _ => none
+  | _ => []
+
+/-- Parse all `(fieldName, fieldType)` pairs from `structure Sizes where ...`. -/
+private def parseAllSizeFieldTypes (body : String) : List (String × String) := Id.run do
+  match body.splitOn "structure Sizes where" with
+  | _ :: rest :: _ =>
+    let mut out : Array (String × String) := #[]
+    for l in rest.splitOn "\n" do
+      let tr := l.trimAscii.toString
+      if tr.isEmpty || tr.startsWith "--" then continue
+      if tr.startsWith "def " || tr.startsWith "end " || tr.startsWith "/-" || tr.startsWith "structure " then break
+      if strContains tr ":" then
+        let parts := tr.splitOn ":"
+        let nm := (parts.headD "").trimAscii.toString
+        let ty := (String.intercalate ":" (parts.drop 1)).trimAscii.toString
+        if !nm.isEmpty && !strContains nm " " && !ty.isEmpty then
+          out := out.push (nm, ty)
+    return out.toList
+  | _ => return []
+
 /-- Parse a single `Lowered/*.lean` file and return `OfficialSpecInfo` if it contains `entryName`. -/
 def parseLoweredFileForEntry (loweredModule : String) (src : String) (entryName : String) :
     Option OfficialSpecInfo := Id.run do
@@ -177,6 +370,12 @@ def parseLoweredFileForEntry (loweredModule : String) (src : String) (entryName 
       specMod
   let pCount := parseParamCount body
   let pTable := parseParamsTable body
+  let bTable := parseBindingTable body
+  let tmTable := parseTensorMapBindings body
+  let ctTable := parseCompileTimeTable body
+  let dtTable := parseDtypeTable body
+  let szFieldTypes := parseAllSizeFieldTypes body
+  let szFields := szFieldTypes.map Prod.fst
   return some {
     loweredModule := loweredModule
     specModule := specModFromFull
@@ -187,6 +386,13 @@ def parseLoweredFileForEntry (loweredModule : String) (src : String) (entryName 
     paramCount := pCount
     archTag := inferArchFromPath loweredModule
     paramsTable := pTable
+    bindingTable := bTable
+    tensorMapBindings := tmTable
+    compileTimeTable := ctTable
+    dtypeTable := dtTable
+    sizeFields := szFields
+    sizeFieldTypes := szFieldTypes
+    sizeFieldName := szFields.head?
   }
 
 /-- Recursively collect all `.lean` files under `dir`. -/
@@ -224,54 +430,383 @@ private def candidateProofsRoots : List System.FilePath :=
   , System.FilePath.mk "proofs"
   ]
 
-/-- Parse `("srcVar", .param "pName" subOff (<srcType>))` entries from `def binding : Binding`. -/
-private def parseBindingTable (body : String) : List (String × String × Nat × String) :=
-  match body.splitOn "def binding : Binding :=" with
-  | _ :: rest :: _ =>
-    let blk := (rest.splitOn "\ndef ").headD rest
-    let lines := blk.splitOn "\n"
-    lines.filterMap fun line =>
-      if !strContains line ".param \"" then none
+/-- Normalize an inline spec expression by collapsing newlines/comments and selecting
+    both top-level `if <compileTimeVar> then <t> else <e>` and embedded `(if ... then ... else ...)`
+    branches using `ctTable`. -/
+private partial def resolveCompileTimeIfs (ctTable : List (String × Int)) (raw : String) : String :=
+  let noComments := String.intercalate " " <|
+    (raw.splitOn "\n").map fun l => ((l.splitOn "--").headD l).trimAscii.toString
+  let s0 := noComments.trimAscii.toString
+  let s := if s0.startsWith "(" && s0.endsWith ")" then
+    -- Strip outer parens only if they match each other
+    let cs := s0.toList.toArray
+    let matched := Id.run do
+      let mut d : Int := 0
+      for i in [0:cs.size] do
+        if cs[i]! == '(' then d := d + 1
+        else if cs[i]! == ')' then
+          d := d - 1
+          if d == 0 && i + 1 < cs.size then return false
+      return d == 0
+    if matched then ((s0.drop 1).dropEnd 1).toString.trimAscii.toString else s0
+  else s0
+  if s.startsWith "if " then
+    -- Split `if <cond> then <tBr> else <eBr>` respecting nested `if ... then ... else`
+    match s.splitOn " then " with
+    | condPart :: restParts =>
+      let condVar := ((condPart.drop 3).toString).trimAscii.toString
+      let afterThen := String.intercalate " then " restParts
+      -- Find matching ` else ` at depth 0
+      let words := afterThen.splitOn " "
+      let (tWords, eWords) := Id.run do
+        let mut depth : Nat := 0
+        let mut pre : Array String := #[]
+        let mut idx : Nat := 0
+        for w in words do
+          if w == "if" || w == "(if" then depth := depth + 1; pre := pre.push w
+          else if w == "else" && depth == 0 then
+            return (pre.toList, words.drop (idx + 1))
+          else
+            if w == "else" && depth > 0 then depth := depth - 1
+            pre := pre.push w
+          idx := idx + 1
+        return (pre.toList, [])
+      if eWords.isEmpty then s
       else
-        match line.splitOn "(\"" with
-        | _ :: afterVar :: _ =>
-          match afterVar.splitOn "\", .param \"" with
-          | [srcVar, afterParam] =>
-            match afterParam.splitOn "\" " with
-            | pName :: afterPNameParts =>
-              let afterPName := String.intercalate "\" " afterPNameParts
-              let toks := (afterPName.trimAscii.toString).splitOn " "
-              match toks with
-              | sOff :: tyRest =>
-                match sOff.toNat? with
-                | some subOff =>
-                  let rawTy := (String.intercalate " " tyRest).trimAscii.toString
-                  let cleanTy :=
-                    if rawTy.endsWith ")," then (rawTy.dropEnd 2).toString.trimAscii.toString
-                    else if rawTy.endsWith ")]" then (rawTy.dropEnd 2).toString.trimAscii.toString
-                    else if rawTy.endsWith ")" then (rawTy.dropEnd 1).toString.trimAscii.toString
-                    else rawTy
-                  some (srcVar, pName, subOff, cleanTy)
-                | none => none
-              | _ => none
-            | _ => none
-          | _ => none
+        let tStr := String.intercalate " " tWords
+        let eStr := String.intercalate " " eWords
+        match ctTable.find? (fun (k, _) => k == condVar) with
+        | some (_, v) =>
+          if v != 0 then resolveCompileTimeIfs ctTable tStr
+          else resolveCompileTimeIfs ctTable eStr
+        | none => s
+    | _ => s
+  else if strContains s "(if " then
+    -- Resolve embedded parenthesized `(if <var> then <t> else <e>)` expressions!
+    match s.splitOn "(if " with
+    | pre :: restParts =>
+      let afterOpen := "if " ++ String.intercalate "(if " restParts
+      let cs := afterOpen.toList.toArray
+      let closeIdx? : Option Nat := Id.run do
+        let mut d : Nat := 1
+        for i in [0:cs.size] do
+          if cs[i]! == '(' then d := d + 1
+          else if cs[i]! == ')' then
+            d := d - 1
+            if d == 0 then return some i
+        return none
+      match closeIdx? with
+      | some ci =>
+        let inner := String.ofList (cs.extract 0 ci).toList
+        let tail := String.ofList (cs.extract (ci + 1) cs.size).toList
+        let resolvedInner := resolveCompileTimeIfs ctTable inner
+        if resolvedInner == inner then s
+        else resolveCompileTimeIfs ctTable (pre ++ "(" ++ resolvedInner ++ ")" ++ tail)
+      | none => s
+    | _ => s
+  else s
+
+/-- Extract compile-time constant equalities on spec sizes (`sz.<name> = k`) from `{ holds := ... }`
+    clauses in `Layout.inputs` using `compileTimeTable` (e.g. `check_hdim_v_oob ∨ Dv = head_dim_v_padded`). -/
+private def extractHoldsSizeConstEqs (holdsExpr : String) (sizeFields : List String)
+    (ctTable : List (String × Int)) : List (String × Int) := Id.run do
+  let noComments := String.intercalate " " <|
+    (holdsExpr.splitOn "\n").map fun l => ((l.splitOn "--").headD l).trimAscii.toString
+  let stripParens (x : String) : String :=
+    let t := x.trimAscii.toString
+    if t.startsWith "(" && t.endsWith ")" then ((t.drop 1).dropEnd 1).toString.trimAscii.toString
+    else t
+  let mut out : Array (String × Int) := #[]
+  for rawConj in noComments.splitOn "∧" do
+    let conj := stripParens rawConj
+    let atom? : Option String :=
+      if strContains conj "∨" then
+        match conj.splitOn "∨" with
+        | [l, r] =>
+          let lt := stripParens l
+          let rt := stripParens r
+          match ctTable.find? (·.1 == lt), ctTable.find? (·.1 == rt) with
+          | some (_, 0), _ => some rt
+          | _, some (_, 0) => some lt
+          | _, _ => none
         | _ => none
+      else some conj
+    if let some atom := atom? then
+      let atom' := stripParens atom
+      match atom'.splitOn " = " with
+      | [lhsRaw, rhsRaw] =>
+        let lhs := stripParens lhsRaw
+        let rhs := stripParens rhsRaw
+        let lookupVal (s : String) : Option Int :=
+          s.toInt? <|> (ctTable.find? (·.1 == s)).map (·.2)
+        if sizeFields.contains lhs then
+          if let some v := lookupVal rhs then out := out.push (s!"sz.{lhs}", v)
+        else if sizeFields.contains rhs then
+          if let some v := lookupVal lhs then out := out.push (s!"sz.{rhs}", v)
+      | _ => pure ()
+  return out.toList.eraseDups
+
+/-- Extract a named field's RHS from a `{ k1 := v1, k2 := v2, ... }` record item in `Layout`. -/
+private def extractLayoutField (item fieldKey : String) : Option String := Id.run do
+  let inner :=
+    let t := item.trimAscii.toString
+    let t := if t.startsWith "{" then (t.drop 1).toString else t
+    if t.endsWith "}" then (t.dropEnd 1).toString else t
+  let keys := ["tensor", "var", "layout", "tolerance", "scale", "grid", "holds"]
+  let lines := inner.splitOn "\n"
+  let mut capturing := false
+  let mut acc : Array String := #[]
+  for rawL in lines do
+    let l := ((rawL.splitOn "--").headD rawL).trimAscii.toString
+    if l.isEmpty then continue
+    let startsKnownKey := keys.any fun k =>
+      l.startsWith s!"{k} " || l.startsWith s!"{k}:="
+    if capturing then
+      if startsKnownKey then break
+      else acc := acc.push l
+    else
+      if l.startsWith s!"{fieldKey} " || l.startsWith s!"{fieldKey}:=" then
+        match l.splitOn ":=" with
+        | _ :: rhsParts =>
+          let rhs := (String.intercalate ":=" rhsParts).trimAscii.toString
+          capturing := true
+          if !rhs.isEmpty then acc := acc.push rhs
+        | _ => pure ()
+  if acc.isEmpty then return none
+  let joined := (String.intercalate " " acc.toList).trimAscii.toString
+  -- Strip trailing `,` if present
+  let clean := if joined.endsWith "," then (joined.dropEnd 1).toString.trimAscii.toString else joined
+  return if clean.isEmpty then none else some clean
+
+/-- Parse bracketed index list `[b, h, i]` from a `tensor := ...` expression. -/
+private def parseIndexVars (tensorExpr : String) : List String :=
+  match tensorExpr.splitOn "[" with
+  | _ :: inside :: _ =>
+    let inner := (inside.splitOn "]").headD ""
+    (inner.splitOn ",").filterMap fun s =>
+      let t := s.trimAscii.toString
+      if t.isEmpty then none else some t
   | _ => []
 
-/-- Parse the first field name from `structure Sizes where <f> : ℕ`. -/
-private def parseSizeFieldName (body : String) : Option String :=
-  match body.splitOn "structure Sizes where" with
-  | _ :: rest :: _ =>
-    let lines := rest.splitOn "\n"
-    lines.findSome? fun l =>
-      let tr := l.trimAscii.toString
-      if tr.isEmpty || tr.startsWith "--" then none
-      else if strContains tr ":" then
-        let nm := ((tr.splitOn ":").headD "").trimAscii.toString
-        if nm.isEmpty || strContains nm " " then none else some nm
+private def gcdNatPre (a b : Nat) : Nat := Nat.gcd a b
+
+private def reduceRatPre (n : Int) (d : Nat) : Int × Nat :=
+  if d == 0 then (0, 1)
+  else
+    let g := gcdNatPre n.natAbs d
+    let g' := if g == 0 then 1 else g
+    (n / (g' : Int), d / g')
+
+private def addRatPre (a b : Int × Nat) : Int × Nat :=
+  reduceRatPre (a.1 * (b.2 : Int) + b.1 * (a.2 : Int)) (a.2 * b.2)
+
+private def subRatPre (a b : Int × Nat) : Int × Nat :=
+  reduceRatPre (a.1 * (b.2 : Int) - b.1 * (a.2 : Int)) (a.2 * b.2)
+
+private def mulRatPre (a b : Int × Nat) : Int × Nat :=
+  reduceRatPre (a.1 * b.1) (a.2 * b.2)
+
+private def divRatPre (a b : Int × Nat) : Option (Int × Nat) :=
+  if b.1 == 0 then none
+  else if b.1 < 0 then some (reduceRatPre (-a.1 * (b.2 : Int)) (a.2 * b.1.natAbs))
+  else some (reduceRatPre (a.1 * (b.2 : Int)) (a.2 * b.1.natAbs))
+
+mutual
+  private partial def parseRatAdd (ts : List String) : Option ((Int × Nat) × List String) := do
+    let (acc0, r0) ← parseRatMul ts
+    let rec go (acc : Int × Nat) : List String → Option ((Int × Nat) × List String)
+      | "+" :: r1 => do let (rhs, r2) ← parseRatMul r1; go (addRatPre acc rhs) r2
+      | "-" :: r1 => do let (rhs, r2) ← parseRatMul r1; go (subRatPre acc rhs) r2
+      | r => some (acc, r)
+    go acc0 r0
+
+  private partial def parseRatMul (ts : List String) : Option ((Int × Nat) × List String) := do
+    let (acc0, r0) ← parseRatPow ts
+    let rec go (acc : Int × Nat) : List String → Option ((Int × Nat) × List String)
+      | "*" :: r1 => do let (rhs, r2) ← parseRatPow r1; go (mulRatPre acc rhs) r2
+      | "/" :: r1 => do let (rhs, r2) ← parseRatPow r1; let q ← divRatPre acc rhs; go q r2
+      | r => some (acc, r)
+    go acc0 r0
+
+  private partial def parseRatPow (ts : List String) : Option ((Int × Nat) × List String) := do
+    let (base, r0) ← parseRatUnary ts
+    match r0 with
+    | "^" :: r1 => do
+      let (expR, r2) ← parseRatUnary r1
+      if expR.2 == 1 && 0 ≤ expR.1 && expR.1 ≤ 31 then
+        let p := expR.1.toNat
+        let mut res : Int × Nat := (1, 1)
+        for _ in List.range p do res := mulRatPre res base
+        some (res, r2)
       else none
-  | _ => none
+    | _ => some (base, r0)
+
+  private partial def parseRatUnary : List String → Option ((Int × Nat) × List String)
+    | "-" :: r => do let (v, r') ← parseRatUnary r; some ((-v.1, v.2), r')
+    | "(" :: r => do
+      let (v, r') ← parseRatAdd r
+      match r' with | ")" :: r'' => some (v, r'') | _ => none
+    | "sigmaRange" :: r => some ((6, 1), r)
+    | tok :: r =>
+      match tok.toInt? with
+      | some z => some ((z, 1), r)
+      | none => none
+    | [] => none
+end
+
+/-- Evaluate a simple constant rational expression from `Pre` (supports `sigmaRange = 6`,
+    integers, `+`, `-`, `*`, `/`, unary `-`, and parens). Returns `(num, den)` with `den > 0`. -/
+private def evalPreConstRat? (raw : String) : Option (Int × Nat) :=
+  let toks : List String := Id.run do
+    let cs := raw.toList.toArray
+    let mut out : Array String := #[]
+    let mut i : Nat := 0
+    while i < cs.size do
+      let c := cs[i]!
+      if c.isWhitespace then i := i + 1
+      else if c ∈ ['+', '-', '*', '/', '^', '(', ')'] then
+        out := out.push (String.singleton c); i := i + 1
+      else if c.isAlphanum || c == '_' then
+        let mut j := i
+        while j < cs.size && (cs[j]!.isAlphanum || cs[j]! == '_') do j := j + 1
+        out := out.push (String.ofList (cs.extract i j).toList); i := j
+      else return []
+    return out.toList
+  if toks.isEmpty then none
+  else
+    match parseRatAdd toks with
+    | some (v, []) => some v
+    | _ => none
+
+/-- Parse `Pre` input value ranges and integer size bounds from the `def <specShortName>` block. -/
+private def parsePreFromSpecBlock (specBlock : String) (sizeFields : List String) :
+    List SpecPreRange × List SpecSizeBound := Id.run do
+  let preBlock := match specBlock.splitOn "Pre " with
+    | _ :: rest :: _ =>
+      let r := (rest.splitOn "f_machine").headD rest
+      let r := (r.splitOn "f_math").headD r
+      (r.splitOn "Layout :=").headD r
+    | _ => ""
+  if preBlock.isEmpty then return ([], [])
+  let cleanPre := String.intercalate " " <|
+    (preBlock.splitOn "\n").map fun l => ((l.splitOn "--").headD l).trimAscii.toString
+  -- Split top-level conjuncts on `∧` and also inspect parenthesized sub-clauses
+  let mut ranges : Array SpecPreRange := #[]
+  let mut sBounds : Array SpecSizeBound := #[]
+  -- Scan `|input.<fld> ...| ≤ <hi>`
+  let absParts := cleanPre.splitOn "|input."
+  for p in absParts.drop 1 do
+    let fld := (((p.splitOn " ").headD p).splitOn "[").headD p
+    let fld := ((fld.splitOn "|").headD fld).trimAscii.toString
+    match p.splitOn "| ≤ " with
+    | _ :: rhsPart :: _ =>
+      let rhsExpr := (((rhsPart.splitOn "∧").headD rhsPart).splitOn ")").headD rhsPart
+      let rhsExpr := rhsExpr.trimAscii.toString
+      if let some (hn, hd) := evalPreConstRat? rhsExpr then
+        ranges := ranges.push { fieldName := s!"input.{fld}", loNum := -hn, loDen := hd, hiNum := hn, hiDen := hd }
+    | _ => pure ()
+  -- Scan `<lo> ≤ input.<fld> ... ∧ input.<fld> ... ≤ <hi>` and `∀ <alias> ∈ input.<fld>, ... <lo> ≤ <x> ∧ <x> ≤ <hi>`
+  let conjuncts := cleanPre.splitOn "∧"
+  let mut curAliasField : Option String := none
+  for i in [0:conjuncts.length] do
+    let c := (conjuncts[i]!).trimAscii.toString
+    if strContains c "∈ input." then
+      match c.splitOn "∈ input." with
+      | _ :: aft :: _ =>
+        let fld := (((aft.splitOn ",").headD aft).splitOn " ").headD aft
+        curAliasField := some s!"input.{fld.trimAscii.toString}"
+      | _ => pure ()
+    if i + 1 < conjuncts.length then
+      let cNext := (conjuncts[i + 1]!).trimAscii.toString
+      -- Check `∀ b h i (x : 𝕜), input.<f> ... = x → lo ≤ x ∧ x ≤ hi`
+      if strContains c "input." && strContains c " = x →" && strContains c " ≤ " && strContains cNext " ≤ " then
+        match c.splitOn "input.", cNext.splitOn " ≤ " with
+        | _ :: afterIn :: _, [_, rhsRaw] =>
+          let fld := (((afterIn.splitOn " ").headD afterIn).splitOn "[").headD afterIn
+          let loPart := match c.splitOn "→" with | _ :: aft :: _ => aft | _ => c
+          match loPart.splitOn " ≤ " with
+          | [loRaw, _] =>
+            let loStr := loRaw.trimAscii.toString
+            let hiStr := ((rhsRaw.splitOn ")").headD rhsRaw).trimAscii.toString
+            match evalPreConstRat? loStr, evalPreConstRat? hiStr with
+            | some (ln, ld), some (hn, hd) =>
+              ranges := ranges.push { fieldName := s!"input.{fld.trimAscii.toString}", loNum := ln, loDen := ld, hiNum := hn, hiDen := hd }
+            | _, _ => pure ()
+          | _ => pure ()
+        | _, _ => pure ()
+      -- Check direct `lo ≤ input.<f> ...` paired with `input.<f> ... ≤ hi`
+      if strContains c " ≤ input." && strContains cNext " ≤ " then
+        match c.splitOn " ≤ input.", cNext.splitOn " ≤ " with
+        | [lhsRaw, afterIn], [_, rhsRaw] =>
+          let fld := (((afterIn.splitOn " ").headD afterIn).splitOn "[").headD afterIn
+          let loStr := ((lhsRaw.splitOn ",").getLastD lhsRaw).trimAscii.toString
+          let loStr := if loStr.startsWith "(" then (loStr.drop 1).toString.trimAscii.toString else loStr
+          let hiStr := ((rhsRaw.splitOn ")").headD rhsRaw).trimAscii.toString
+          match evalPreConstRat? loStr, evalPreConstRat? hiStr with
+          | some (ln, ld), some (hn, hd) =>
+            ranges := ranges.push { fieldName := s!"input.{fld.trimAscii.toString}", loNum := ln, loDen := ld, hiNum := hn, hiDen := hd }
+          | _, _ => pure ()
+        | _, _ => pure ()
+      -- Check `∀ alias ∈ input.<f>, ... lo ≤ x ∧ x ≤ hi`
+      else if let some af := curAliasField then
+        if strContains c " ≤ " && strContains cNext " ≤ " then
+          let loPart := match c.splitOn "→" with | _ :: aft :: _ => aft | _ => c
+          match loPart.splitOn " ≤ ", cNext.splitOn " ≤ " with
+          | [loRaw, _], [_, hiRaw] =>
+            let loStr := loRaw.trimAscii.toString
+            let hiStr := ((hiRaw.splitOn ")").headD hiRaw).trimAscii.toString
+            match evalPreConstRat? loStr, evalPreConstRat? hiStr with
+            | some (ln, ld), some (hn, hd) =>
+              ranges := ranges.push { fieldName := af, loNum := ln, loDen := ld, hiNum := hn, hiDen := hd }
+              curAliasField := none
+            | _, _ => pure ()
+          | _, _ => pure ()
+      -- Check integer size bounds `lo ≤ <Sz> ∧ <Sz> ≤ hi`
+      for sf in sizeFields do
+        if strContains c s!" ≤ {sf}" && strContains cNext s!"{sf} ≤ " then
+          match c.splitOn s!" ≤ {sf}", cNext.splitOn s!"{sf} ≤ " with
+          | [loRaw, _], [_, hiRaw] =>
+            let loStr := ((loRaw.splitOn "(").getLastD loRaw).trimAscii.toString
+            let hiStr := ((hiRaw.splitOn ")").headD hiRaw).trimAscii.toString
+            match evalPreConstRat? loStr, evalPreConstRat? hiStr with
+            | some (ln, 1), some (hn, 1) =>
+              sBounds := sBounds.push { sizeName := sf, lo := ln, hi := hn }
+            | _, _ => pure ()
+          | _, _ => pure ()
+  return (ranges.toList.eraseDups, sBounds.toList.eraseDups)
+
+/-- Parse a `tolerance := ...` expression using `dtypeTable` (for `.byFormat`). -/
+private def parseOutputTolerance (outField outVar tolRaw : String) (dtypeTable : List (String × String)) :
+    Option SpecOutputTol :=
+  let t := tolRaw.trimAscii.toString
+  let parseScaledOrAllclose (s : String) : Option SpecOutputTol :=
+    let parsePair (isScaled : Bool) (after : String) : Option SpecOutputTol :=
+      -- Extract two parenthesized or bare rationals `(a / b) (c / d)`
+      let parts := after.trimAscii.toString.splitOn ")"
+      let extractRat (p : String) : Option (Int × Nat) :=
+        let q := ((p.splitOn "(").getLastD p).trimAscii.toString
+        evalPreConstRat? q
+      match parts with
+      | p1 :: p2 :: _ =>
+        match extractRat p1, extractRat p2 with
+        | some (rn, rd), some (an, ad) =>
+          some { outField, isScaled, rtolNum := rn, rtolDen := rd, atolNum := an, atolDen := ad }
+        | _, _ => none
+      | _ => none
+    if strContains s ".scaled " then
+      match s.splitOn ".scaled " with | _ :: aft :: _ => parsePair true aft | _ => none
+    else if strContains s ".allclose " then
+      match s.splitOn ".allclose " with | _ :: aft :: _ => parsePair false aft | _ => none
+    else if strContains s ".intermediate" then
+      some { outField, isScaled := false, isIntermediate := true, rtolNum := 1, rtolDen := 1000, atolNum := 1, atolDen := 1000 }
+    else none
+  if strContains t ".byFormat" then
+    let dtype := (dtypeTable.find? (fun (k, _) => k == s!"{outVar}.dtype")).map (·.2) |>.getD "bf16"
+    match t.splitOn s!".{dtype}," with
+    | _ :: aft :: _ => parseScaledOrAllclose ((aft.splitOn "]").headD aft)
+    | _ => parseScaledOrAllclose t
+  else
+    parseScaledOrAllclose t
 
 /-- Split top-level `{ ... }` items inside a bracketed `[ ... ]` list in Lean source. -/
 private def splitBraceItems (s : String) : List String := Id.run do
@@ -298,6 +833,221 @@ private def splitBraceItems (s : String) : List String := Id.run do
     else if inItem then
       cur := c :: cur
   return items.toList
+
+/-- Extract `<var> = <intConst>` facts from `{ holds := ... }` clauses (e.g. `Varlen = 0 ∧ cu_seqlens = 0 ∧ seqused = 0`)
+    so compile-time `if <var> then ... else ...` branches in `Layout` resolve automatically. -/
+private def extractHoldsVarConsts (holdsExpr : String) : List (String × Int) := Id.run do
+  let noComments := String.intercalate " " <|
+    (holdsExpr.splitOn "\n").map fun l => ((l.splitOn "--").headD l).trimAscii.toString
+  let stripParens (x : String) : String :=
+    let t := x.trimAscii.toString
+    if t.startsWith "(" && t.endsWith ")" then ((t.drop 1).dropEnd 1).toString.trimAscii.toString
+    else t
+  let mut out : Array (String × Int) := #[]
+  for rawConj in noComments.splitOn "∧" do
+    let conj := stripParens rawConj
+    if !strContains conj "∨" && !strContains conj "if " then
+      match conj.splitOn " = " with
+      | [lhsRaw, rhsRaw] =>
+        let lhs := stripParens lhsRaw
+        let rhs := stripParens rhsRaw
+        if !strContains lhs " " then
+          if let some v := rhs.toInt? then out := out.push (lhs, v)
+        if !strContains rhs " " then
+          if let some v := lhs.toInt? then out := out.push (rhs, v)
+      | _ => pure ()
+  return out.toList.eraseDups
+
+/-- Extract `(varName, divisor, upperBound)` facts from `{ holds := ... }` clauses
+    (e.g. `shape_O[1] % 8 = 0` and `shape_O[1] ≤ kHeadDim` with `kHeadDim = 128`). -/
+private def extractHoldsDivBounds (holdsList : List String) (ctTable : List (String × Int))
+    (szBinds : List SpecSizeBinding) : List (String × Int × Int) := Id.run do
+  let stripP (x : String) : String :=
+    let t := x.trimAscii.toString
+    if t.startsWith "(" && t.endsWith ")" then ((t.drop 1).dropEnd 1).toString.trimAscii.toString
+    else t
+  let lookupInt (s : String) : Option Int :=
+    s.toInt? <|> (ctTable.find? (·.1 == s)).map (·.2)
+  let mut divs : Array (String × Int) := #[]
+  let mut ubs : Array (String × Int) := #[]
+  for hExpr in holdsList do
+    let noComments := String.intercalate " " <|
+      (hExpr.splitOn "\n").map fun l => ((l.splitOn "--").headD l).trimAscii.toString
+    for rawConj in noComments.splitOn "∧" do
+      let c := stripP rawConj
+      if strContains c " % " && strContains c " = 0" then
+        match c.splitOn " % " with
+        | [lhs, rhs] =>
+          let varNm := stripP lhs
+          let dStr := stripP ((rhs.splitOn " = ").headD rhs)
+          if let some d := lookupInt dStr then
+            if d > 1 then divs := divs.push (varNm, d)
+        | _ => pure ()
+      if strContains c " ≤ " then
+        match c.splitOn " ≤ " with
+        | [lhs, rhs] =>
+          let varNm := stripP lhs
+          let ubStr := stripP rhs
+          if let some ub := lookupInt ubStr then
+            if ub > 0 then ubs := ubs.push (varNm, ub)
+        | _ => pure ()
+  let mut out : Array (String × Int × Int) := #[]
+  for sb in szBinds do
+    let d? := (divs.find? (fun (v, _) => v == sb.varExpr || v == sb.sizeName)).map (·.2)
+    let ub? := (ubs.find? (fun (v, _) => v == sb.varExpr || v == sb.sizeName)).map (·.2)
+    match d?, ub? with
+    | some d, some ub => out := out.push (s!"sz.{sb.sizeName}", d, ub)
+    | _, _ => pure ()
+  return out.toList.eraseDups
+
+/-- Enrich an `OfficialSpecInfo` with ALL `Layout`, `Pre`, `Sizes`, and `Tolerance` metadata
+    extracted directly from `specSrc` (`specs/<specModule>.lean` or external `--spec-file`)! -/
+def enrichWithSpecSource (info : OfficialSpecInfo) (specSrc : String) : OfficialSpecInfo := Id.run do
+  let specBlock :=
+    if !info.specShortName.isEmpty then
+      match specSrc.splitOn s!"def {info.specShortName}" with
+      | _ :: rest :: _ => (rest.splitOn "\nend ").headD rest
+      | _ => specSrc
+    else specSrc
+  let (preRanges, preSizeBounds) := parsePreFromSpecBlock specBlock info.sizeFields
+  match specBlock.splitOn "Layout :=" with
+  | _ :: afterLay :: _ =>
+    let inputsBlk := match afterLay.splitOn "inputs := [" with
+      | _ :: r :: _ => (r.splitOn "outputs := [").headD r
+      | _ => ""
+    let outputsBlk := match afterLay.splitOn "outputs := [" with
+      | _ :: r :: _ => (r.splitOn "\nnamespace ").headD r
+      | _ => ""
+    let inItems := splitBraceItems inputsBlk
+    let outItems := splitBraceItems outputsBlk
+    -- First pass over `holds` clauses to augment `compileTimeTable` with provably constant vars (e.g. `cu_seqlens = 0`)
+    let mut effCtTable : List (String × Int) := info.compileTimeTable
+    let mut szConstEqs : Array (String × Int) := #[]
+    let mut holdsExprs : Array String := #[]
+    for it in inItems do
+      if let some hExpr := extractLayoutField it "holds" then
+        holdsExprs := holdsExprs.push hExpr
+        for kv in extractHoldsVarConsts hExpr do
+          if !(effCtTable.any (·.1 == kv.1)) then
+            effCtTable := effCtTable ++ [kv]
+    for it in inItems do
+      if let some hExpr := extractLayoutField it "holds" then
+        for eq in extractHoldsSizeConstEqs hExpr info.sizeFields effCtTable do
+          szConstEqs := szConstEqs.push eq
+    let mut sizeIdx : Option Nat := none
+    let mut sizeVar : Option String := none
+    let mut gridIdx : Option Nat := none
+    let mut inVars : List (Nat × String × String × Bool) := []
+    let mut layItems : Array SpecLayoutItem := #[]
+    let mut szBinds : Array SpecSizeBinding := #[]
+    let mut outTols : Array SpecOutputTol := #[]
+    for (it, idx) in inItems.zipIdx do
+      if strContains it "grid :=" && gridIdx.isNone then
+        gridIdx := some idx
+      if let some tExpr := extractLayoutField it "tensor" then
+        let vRaw := (extractLayoutField it "var").getD ""
+        let vResolved := resolveCompileTimeIfs effCtTable vRaw
+        let lRaw := (extractLayoutField it "layout").getD ""
+        let lResolved := resolveCompileTimeIfs effCtTable lRaw
+        if tExpr.startsWith "input." then
+          let fld0 := (tExpr.drop 6).toString
+          let fld := (((fld0.splitOn "[").headD fld0).splitOn ".").headD fld0
+          let fld := fld.trimAscii.toString
+          let idxVs := parseIndexVars tExpr
+          if !vResolved.isEmpty then
+            inVars := inVars ++ [(idx, fld, vResolved, !lResolved.isEmpty)]
+            layItems := layItems.push {
+              isOutput := false, isState := false,
+              fieldName := s!"input.{fld}", varName := vResolved,
+              indexVars := idxVs, layoutExpr := lResolved
+            }
+        else if tExpr.startsWith "state" then
+          let idxVs := parseIndexVars tExpr
+          let stFldName :=
+            if tExpr.startsWith "state." then
+              let f0 := (tExpr.drop 6).toString
+              let f := (((f0.splitOn "[").headD f0).splitOn ".").headD f0
+              s!"state.{f.trimAscii.toString}"
+            else "state"
+          if !vResolved.isEmpty then
+            layItems := layItems.push {
+              isOutput := false, isState := true,
+              fieldName := stFldName, varName := vResolved,
+              indexVars := idxVs, layoutExpr := lResolved
+            }
+        else
+          -- Size binding (`tensor := R`, `tensor := H`, `tensor := seqlen_q[b]`, etc.)
+          let szNm := ((tExpr.splitOn "[").headD tExpr).trimAscii.toString
+          if info.sizeFields.contains szNm || info.sizeFieldName == some szNm then
+            if !vResolved.isEmpty then
+              szBinds := szBinds.push { sizeName := szNm, varExpr := vResolved }
+              if sizeIdx.isNone && !strContains tExpr "[" then
+                sizeIdx := some idx
+                sizeVar := some vResolved
+    let mut firstOutVar : Option String := none
+    let mut firstOutField : Option String := none
+    for it in outItems do
+      if let some tExpr := extractLayoutField it "tensor" then
+        let vRaw := (extractLayoutField it "var").getD ""
+        let vResolved := resolveCompileTimeIfs effCtTable vRaw
+        let lRaw := (extractLayoutField it "layout").getD ""
+        let lResolved := resolveCompileTimeIfs effCtTable lRaw
+        let tolRaw? := extractLayoutField it "tolerance"
+        let idxVs := parseIndexVars tExpr
+        if tExpr.startsWith "output." then
+          let fld0 := (tExpr.drop 7).toString
+          let fld := (((fld0.splitOn "[").headD fld0).splitOn ".").headD fld0
+          let fld := fld.trimAscii.toString
+          if firstOutVar.isNone && !vResolved.isEmpty then firstOutVar := some vResolved
+          if firstOutField.isNone && !fld.isEmpty then firstOutField := some fld
+          layItems := layItems.push {
+            isOutput := true, isState := false,
+            fieldName := s!"output.{fld}", varName := vResolved,
+            indexVars := idxVs, layoutExpr := lResolved, toleranceStr := tolRaw?
+          }
+          if let some tr := tolRaw? then
+            if let some tol := parseOutputTolerance fld vResolved tr info.dtypeTable then
+              outTols := outTols.push tol
+        else if tExpr.startsWith "state" then
+          let stFld :=
+            if tExpr.startsWith "state." then
+              let f0 := (tExpr.drop 6).toString
+              let f := (((f0.splitOn "[").headD f0).splitOn ".").headD f0
+              f.trimAscii.toString
+            else ""
+          let stFldName := if stFld.isEmpty then "state" else s!"state.{stFld}"
+          if firstOutVar.isNone && !vResolved.isEmpty then firstOutVar := some vResolved
+          if firstOutField.isNone && !stFld.isEmpty then firstOutField := some stFld
+          layItems := layItems.push {
+            isOutput := true, isState := true,
+            fieldName := stFldName, varName := vResolved,
+            indexVars := idxVs, layoutExpr := lResolved, toleranceStr := tolRaw?
+          }
+          if let some tr := tolRaw? then
+            let tolFld := if stFld.isEmpty then "state" else stFld
+            if let some tol := parseOutputTolerance tolFld vResolved tr info.dtypeTable then
+              outTols := outTols.push tol
+    let szDivBounds := extractHoldsDivBounds holdsExprs.toList effCtTable szBinds.toList
+    return {
+      info with
+      outVarName := firstOutVar <|> info.outVarName
+      outFieldName := firstOutField <|> info.outFieldName
+      sizeVarName := sizeVar <|> info.sizeVarName
+      inputCount := inItems.length
+      sizeInputIdx := sizeIdx <|> info.sizeInputIdx
+      gridInputIdx := gridIdx <|> info.gridInputIdx
+      inputVarItems := if inVars.isEmpty then info.inputVarItems else inVars
+      layoutItems := layItems.toList
+      sizeBindings := szBinds.toList
+      preRanges := preRanges
+      preSizeBounds := preSizeBounds
+      outputTolerances := outTols.toList
+      sizeConstEqs := szConstEqs.toList.eraseDups
+      sizeDivBounds := szDivBounds
+      specSource := some specSrc
+    }
+  | _ =>
+    return { info with preRanges := preRanges, preSizeBounds := preSizeBounds, specSource := some specSrc }
 
 /-- Extract identifier right after `var :=` inside a `{ ... }` layout item. -/
 private def parseVarInItem (item : String) : Option String :=
@@ -402,33 +1152,26 @@ def discoverExternalSpec (specFilePath : String) (entryName : String) :
   let baseOpt := parseLoweredFileForEntry "UserSpec" src ns
   let some base := baseOpt
     | return .error s!"Failed to parse `MemSpec.of` in namespace `{ns}` of {specFilePath}"
-  let nsSplits := src.splitOn s!"namespace {ns}\n"
-  let body := match nsSplits with
-    | _ :: rest :: _ => (rest.splitOn s!"\nend {ns}").headD rest
-    | _ => src
-  let pTable := parseParamsTable body
-  let bTable := parseBindingTable body
-  let sf := parseSizeFieldName body
-  let (outVar, outField, sizeVar, inCnt, szIdx, gdIdx, inVars) := parseLayoutMeta src sf
-  let specMod := if base.specModule.isEmpty then "UserSpec" else base.specModule
-  return .ok {
+  let base' := {
     base with
     loweredModule := "UserSpec"
-    specModule := specMod
+    specModule := if base.specModule.isEmpty then "UserSpec" else base.specModule
     entryNamespace := ns
     externalSpecPath := some specFilePath
     externalSpecSource := some src
-    paramsTable := pTable
-    bindingTable := bTable
-    outVarName := outVar
-    outFieldName := outField
-    sizeFieldName := sf
-    sizeVarName := sizeVar
-    inputCount := inCnt
-    sizeInputIdx := szIdx
-    gridInputIdx := gdIdx
-    inputVarItems := inVars
-    specSource := some src
+  }
+  let enriched := enrichWithSpecSource base' src
+  -- Preserve fallback `parseLayoutMeta` if `enrichWithSpecSource` found no inputVarItems (for simple single-line layouts)
+  let (outVar, outField, sizeVar, inCnt, szIdx, gdIdx, inVars) := parseLayoutMeta src enriched.sizeFieldName
+  return .ok {
+    enriched with
+    outVarName := enriched.outVarName <|> outVar
+    outFieldName := enriched.outFieldName <|> outField
+    sizeVarName := enriched.sizeVarName <|> sizeVar
+    inputCount := if enriched.inputCount > 0 then enriched.inputCount else inCnt
+    sizeInputIdx := enriched.sizeInputIdx <|> szIdx
+    gridInputIdx := enriched.gridInputIdx <|> gdIdx
+    inputVarItems := if !enriched.inputVarItems.isEmpty then enriched.inputVarItems else inVars
   }
 
 /-- Automatically discover the official `Lowered.*` spec for `entryName`.
@@ -452,7 +1195,7 @@ def discoverOfficialSpec (entryName : String) (ptxSrc : String) (ptxPath : Strin
       match parseLoweredFileForEntry modName src entryName with
       | some info =>
         let spSrc ← loadSpecSourceForModule info.specModule
-        return some { info with specSource := spSrc }
+        return some (match spSrc with | some s => enrichWithSpecSource info s | none => info)
       | none => return none
     return none
 
@@ -474,6 +1217,6 @@ def discoverOfficialSpec (entryName : String) (ptxSrc : String) (ptxPath : Strin
       else
         first
     let spSrc ← loadSpecSourceForModule chosen.specModule
-    return some { chosen with specSource := spSrc }
+    return some (match spSrc with | some s => enrichWithSpecSource chosen s | none => chosen)
 
 end TensorLean.Spec

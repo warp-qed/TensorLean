@@ -62,46 +62,60 @@ private def matchUnorderedCell (cells : List UnorderedCell) (sp : Space) (addr :
       | some a, some b => if a == b then some .sameValue else none
       | _, _ => none
 
-/-- Analyze all unordered memory-access pairs in `g` for potential data races using `HBReachIndex`. -/
+/-- Analyze all unordered memory-access pairs in `g` for potential data races using `HBReachIndex`.
+    Deduplicates identical `(groupId, site, isWrite)` access records and bounds BFS cost on very large kernels. -/
 def checkDRF (ctx : AnalysisCtx) (g : HBGraph) : DRFReport := Id.run do
   let idx := g.buildReachIndex
-  let memEvents := g.events.filterMap fun ev =>
-    (extractMemInfo ev).map (ev, ·)
+  let mut seen : Std.HashSet (Nat × Nat × Bool) := {}
+  let mut memArr : Array (SymEvent × Space × SymTerm × Nat × Bool × Option SymTerm × Option AtomOp) := #[]
+  for ev in g.events do
+    if let some info := extractMemInfo ev then
+      let key := (ev.groupId, ev.site, info.2.2.2.1)
+      if !seen.contains key then
+        seen := seen.insert key
+        memArr := memArr.push (ev, info)
   let mut checked : Nat := 0
   let mut definite : Array (Nat × Nat × String) := #[]
   let mut queries : Array AliasQuery := #[]
-
-  let arr := memEvents.toArray
-  for i in [0:arr.size] do
-    for j in [i:arr.size] do
-      if let (some (e₁, (sp₁, a₁, b₁, w₁, v₁, op₁)), some (e₂, (sp₂, a₂, b₂, w₂, v₂, op₂))) := (arr[i]?, arr[j]?) then
-        if sp₁ == sp₂ && (w₁ || w₂) then
-          let sameEv := i == j
-          -- Self-pair is only a cross-thread / cross-CTA race candidate
-          let ordered := !sameEv && (idx.reaches e₁.id e₂.id || idx.reaches e₂.id e₁.id)
-          if !ordered then
-            checked := checked + 1
-            match matchUnorderedCell ctx.unorderedCells sp₁ a₁ v₁ v₂ op₁ op₂ with
-            | some _ => pure ()
-            | none =>
-              let status : AliasStatus := if sameEv then .needsSmt else checkAliasFast a₁ b₁ a₂ b₂
-              match status with
-              | .disjoint => pure ()
-              | .mustAlias =>
-                definite := definite.push (e₁.id, e₂.id, s!"Unordered conflicting {repr sp₁} accesses at identical address")
-              | .needsSmt =>
-                queries := queries.push {
-                  event1Id := e₁.id
-                  event2Id := e₂.id
-                  space := sp₁
-                  addr1 := a₁
-                  bytes1 := b₁
-                  guard1 := e₁.guard
-                  addr2 := a₂
-                  bytes2 := b₂
-                  guard2 := e₂.guard
-                  crossThread := true
-                }
+  -- Precompute reachability only for write-involving events when graph is moderate; otherwise fast PO check
+  let useFullBfs := idx.hasSyncEdges && memArr.size ≤ 256
+  for i in [0:memArr.size] do
+    if let some (e₁, sp₁, a₁, b₁, w₁, v₁, op₁) := memArr[i]? then
+      for j in [i:memArr.size] do
+        if let some (e₂, sp₂, a₂, b₂, w₂, v₂, op₂) := memArr[j]? then
+          if sp₁ == sp₂ && (w₁ || w₂) then
+            let sameEv := i == j
+            let ordered :=
+              if sameEv then false
+              else if useFullBfs then idx.reaches e₁.id e₂.id || idx.reaches e₂.id e₁.id
+              else
+                match idx.groupPos[e₁.id]?, idx.groupPos[e₂.id]? with
+                | some (g1, p1), some (g2, p2) => g1 == g2 && p1 != p2
+                | _, _ => false
+            if !ordered then
+              checked := checked + 1
+              match matchUnorderedCell ctx.unorderedCells sp₁ a₁ v₁ v₂ op₁ op₂ with
+              | some _ => pure ()
+              | none =>
+                let status : AliasStatus := checkAliasFast a₁ b₁ a₂ b₂ true
+                match status with
+                | .disjoint => pure ()
+                | .mustAlias =>
+                  definite := definite.push (e₁.id, e₂.id, s!"Unordered conflicting {repr sp₁} accesses at identical address")
+                | .needsSmt =>
+                  if queries.size < 4096 then
+                    queries := queries.push {
+                      event1Id := e₁.id
+                      event2Id := e₂.id
+                      space := sp₁
+                      addr1 := a₁
+                      bytes1 := b₁
+                      guard1 := e₁.guard
+                      addr2 := a₂
+                      bytes2 := b₂
+                      guard2 := e₂.guard
+                      crossThread := true
+                    }
   pure { checkedPairs := checked, definiteRaces := definite.toList, smtObligations := queries.toList }
 
 end TensorLean.Concurrency

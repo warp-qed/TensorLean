@@ -16,6 +16,23 @@ private def parseFlag (args : List String) (flag : String) : Option String :=
   | a :: b :: rest => if a == flag then some b else parseFlag (b :: rest) flag
   | [_] => none
 
+/-- Score how well a PTX `.entry` name matches the enclosing file path (for multi-entry PTX files
+    such as FA3 `FlashAttnBwdSm90/.../kernel.ptx` that bundle Preprocess + Mainloop + Postprocess). -/
+private def entryPathScore (ptxPath : System.FilePath) (entryName : String) : Nat :=
+  let parts := ptxPath.toString.splitOn "/"
+  -- Match the kernel family directory (typically 2nd-to-last component: `.../<Kernel>/<Hash>/kernel.ptx`)
+  let targetDir? := match parts.reverse with
+    | _ :: _ :: kern :: _ => some kern
+    | _ :: kern :: _ => some kern
+    | _ => none
+  match targetDir? with
+  | some kd =>
+    if kd.isEmpty then 0
+    else if (entryName.splitOn kd).length > 1 then 100 + kd.length
+    else if (entryName.toLower.splitOn kd.toLower).length > 1 then 50 + kd.length
+    else 0
+  | none => 0
+
 private def loadKernel (ptxPath : System.FilePath) (entry? : Option String) : IO (Except String (String × Kernel)) := do
   let src ← IO.FS.readFile ptxPath
   match entry? with
@@ -32,8 +49,15 @@ private def loadKernel (ptxPath : System.FilePath) (entry? : Option String) : IO
     | .error e => pure (.error e)
     | .ok m =>
       match m.kernels with
-      | k :: _ => pure (.ok (src, k))
       | [] => pure (.error s!"No `.entry` kernel found in {ptxPath}")
+      | [k] => pure (.ok (src, k))
+      | k0 :: rest =>
+        let best := rest.foldl (init := (k0, entryPathScore ptxPath k0.name)) fun (bk, bs) k =>
+          let sc := entryPathScore ptxPath k.name
+          if sc > bs then (k, sc) else (bk, bs)
+        let k := best.1
+        let sliced := TensorLean.Cert.extractSingleEntryPtx src k.name
+        pure (.ok (if sliced.isEmpty then src else sliced, k))
 
 private def resolveSpec (entryName ptxSrc ptxStr : String)
     (specFile? specMod? : Option String) : IO (Except String (Option TensorLean.Spec.OfficialSpecInfo)) := do
@@ -48,10 +72,26 @@ private def resolveSpec (entryName ptxSrc ptxStr : String)
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | "inspect-spec" :: modStr :: rest =>
+    let entry? := parseFlag rest "--entry"
+    match ← TensorLean.Spec.extractMetaMemSpecs modStr entry? with
+    | .error e =>
+      IO.eprintln s!"MetaM spec extraction error: {e}"
+      return 1
+    | .ok specs =>
+      IO.println s!"Extracted {specs.length} MemSpec declaration(s) from `{modStr}` via Lean 4 MetaM:"
+      for (sp, idx) in specs.zipIdx do
+        IO.println s!"\n--- Entry #{idx + 1} ---"
+        IO.println sp.formatSummary
+      return 0
   | "inspect" :: ptxStr :: rest =>
     let entry? := parseFlag rest "--entry"
     let spec? := parseFlag rest "--spec"
     let specFile? := parseFlag rest "--spec-file"
+    let sourceFile? := parseFlag rest "--source-file"
+    let assertedPtx? := parseFlag rest "--asserted-ptx"
+    let enableSmt := !(rest.contains "--no-smt")
+    let enableMetaSpec := !(rest.contains "--no-meta-spec")
     match ← loadKernel ptxStr entry? with
     | .error e =>
       IO.eprintln s!"Error parsing PTX: {e}"
@@ -62,18 +102,44 @@ def main (args : List String) : IO UInt32 := do
         IO.eprintln s!"Error loading external spec: {e}"
         return 1
       | .ok specInfo =>
-        match runPipeline k (specInfo := specInfo) with
+        let varMap := (specInfo.map (fun sp => (TensorLean.Spec.deriveSpecMeta sp).sourceVarToLean)).getD []
+        let srcAsserts ← match sourceFile? with
+          | none => pure TensorLean.Spec.SourceAssertBundle.empty
+          | some sf =>
+            match ← TensorLean.Spec.loadSourceAssertsForPtx sf ptxSrc assertedPtx? varMap with
+            | .ok b =>
+              if !b.codegenDiffs.isEmpty then
+                IO.eprintln s!"Error: TENSORLEAN_ASSERT modified PTX codegen: {b.codegenDiffs}"
+                return 1
+              pure b
+            | .error e =>
+              IO.eprintln s!"Error loading in-operator source asserts from {sf}: {e}"
+              return 1
+        match ← runPipelineIO k (specInfo := specInfo) (sourceAsserts := srcAsserts) (enableSmt := enableSmt) (enableMetaSpec := enableMetaSpec) with
         | .error e =>
           IO.eprintln s!"Pipeline error: {e}"
           return 1
         | .ok report =>
           IO.println report.formatSummary
+          if rest.contains "--debug-writes" then
+            IO.println s!"--- specMeta.layouts4D: {reprStr report.specMeta.layouts4D}"
+            IO.println s!"--- specMeta.sizeConstEqs: {reprStr report.specMeta.sizeConstEqs}"
+            IO.println s!"--- specMeta.inputRanges: {reprStr report.specMeta.inputRanges}"
+            for (site, outFld, _, plan) in report.rewritePlans do
+              if !plan.joined then
+                IO.println s!"[UNJOINED site={site} field={outFld}]"
+                IO.println s!"  normK: {(plan.normKernel.render.take 350).toString}"
+                IO.println s!"  normS: {(plan.normSpec.render.take 350).toString}"
           return 0
   | "verify" :: ptxStr :: rest =>
     let entry? := parseFlag rest "--entry"
     let out? := parseFlag rest "--out"
     let spec? := parseFlag rest "--spec"
     let specFile? := parseFlag rest "--spec-file"
+    let sourceFile? := parseFlag rest "--source-file"
+    let assertedPtx? := parseFlag rest "--asserted-ptx"
+    let enableSmt := !(rest.contains "--no-smt")
+    let enableMetaSpec := !(rest.contains "--no-meta-spec")
     match ← loadKernel ptxStr entry? with
     | .error e =>
       IO.eprintln s!"Error parsing PTX: {e}"
@@ -84,7 +150,20 @@ def main (args : List String) : IO UInt32 := do
         IO.eprintln s!"Error loading external spec: {e}"
         return 1
       | .ok specInfo =>
-        match runPipeline k (specInfo := specInfo) with
+        let varMap := (specInfo.map (fun sp => (TensorLean.Spec.deriveSpecMeta sp).sourceVarToLean)).getD []
+        let srcAsserts ← match sourceFile? with
+          | none => pure TensorLean.Spec.SourceAssertBundle.empty
+          | some sf =>
+            match ← TensorLean.Spec.loadSourceAssertsForPtx sf ptxSrc assertedPtx? varMap with
+            | .ok b =>
+              if !b.codegenDiffs.isEmpty then
+                IO.eprintln s!"Error: TENSORLEAN_ASSERT modified PTX codegen: {b.codegenDiffs}"
+                return 1
+              pure b
+            | .error e =>
+              IO.eprintln s!"Error loading in-operator source asserts from {sf}: {e}"
+              return 1
+        match ← runPipelineIO k (specInfo := specInfo) (sourceAsserts := srcAsserts) (enableSmt := enableSmt) (enableMetaSpec := enableMetaSpec) with
         | .error e =>
           IO.eprintln s!"Pipeline error: {e}"
           return 1
@@ -97,6 +176,7 @@ def main (args : List String) : IO UInt32 := do
           return 0
   | _ =>
     IO.eprintln "Usage:"
-    IO.eprintln "  tensorlean inspect <kernel.ptx> [--entry <name>] [--spec <Lowered.Module>] [--spec-file <path/to/Spec.lean>]"
-    IO.eprintln "  tensorlean verify  <kernel.ptx> [--entry <name>] [--spec <Lowered.Module>] [--spec-file <path/to/Spec.lean>] [--out <dir>]"
+    IO.eprintln "  tensorlean inspect      <kernel.ptx> [--entry <name>] [--spec <Lowered.Module>] [--spec-file <Spec.lean>] [--source-file <op.cu>] [--asserted-ptx <asserted.ptx>] [--no-smt] [--no-meta-spec]"
+    IO.eprintln "  tensorlean verify       <kernel.ptx> [--entry <name>] [--spec <Lowered.Module>] [--spec-file <Spec.lean>] [--source-file <op.cu>] [--asserted-ptx <asserted.ptx>] [--out <dir>] [--no-smt] [--no-meta-spec]"
+    IO.eprintln "  tensorlean inspect-spec <Lowered.Module> [--entry <name>]"
     return 1

@@ -8,7 +8,6 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENGINE_DIR = REPO_ROOT / "engine"
 UPSTREAM_DIR = REPO_ROOT
@@ -53,11 +52,18 @@ def find_lean_bin_dir() -> Path | None:
 
 
 def build_lean_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Return process environment with Lean 4.34.1 bin directory prepended to PATH."""
+    """Return process environment with Lean 4.34.1 and local pixi bin directories prepended to PATH."""
     env = os.environ.copy()
+    prefix_dirs: list[str] = []
     lean_dir = find_lean_bin_dir()
     if lean_dir is not None:
-        env["PATH"] = f"{lean_dir}:{env.get('PATH', '')}"
+        prefix_dirs.append(str(lean_dir))
+    pixi_bin = REPO_ROOT / ".pixi" / "envs" / "default" / "bin"
+    if pixi_bin.is_dir():
+        prefix_dirs.append(str(pixi_bin))
+    if prefix_dirs:
+        cur_path = env.get("PATH", "")
+        env["PATH"] = ":".join(prefix_dirs) + (f":{cur_path}" if cur_path else "")
     if extra_env:
         env.update(extra_env)
     return env
